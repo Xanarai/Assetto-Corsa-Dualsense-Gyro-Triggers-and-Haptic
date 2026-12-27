@@ -4,13 +4,40 @@ Reads physics, graphics, and static vehicle telemetry via Windows memory-mapped 
 (acpmf_physics, acpmf_graphics, and acpmf_static).
 """
 
+import sys
 import time
 import mmap
 import ctypes
+from ctypes import wintypes
 import logging
-from typing import Optional
+from typing import Optional, Tuple
 
 logger = logging.getLogger("DualSenseACBridge.ACSharedMemory")
+
+FILE_MAP_READ = 0x0004
+
+if sys.platform == "win32":
+    _kernel32 = ctypes.windll.kernel32
+    _OpenFileMappingW = _kernel32.OpenFileMappingW
+    _OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    _OpenFileMappingW.restype = wintypes.HANDLE
+
+    _MapViewOfFile = _kernel32.MapViewOfFile
+    _MapViewOfFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
+    _MapViewOfFile.restype = wintypes.LPVOID
+
+    _UnmapViewOfFile = _kernel32.UnmapViewOfFile
+    _UnmapViewOfFile.argtypes = [wintypes.LPCVOID]
+    _UnmapViewOfFile.restype = wintypes.BOOL
+
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+else:
+    _OpenFileMappingW = None
+    _MapViewOfFile = None
+    _UnmapViewOfFile = None
+    _CloseHandle = None
 
 
 class SPageFilePhysics(ctypes.Structure):
@@ -170,13 +197,20 @@ class ACSharedMemoryReader:
     """Manages memory-mapped file handles and reads live Assetto Corsa telemetry."""
 
     def __init__(self):
+        self._handle_physics: Optional[int] = None
+        self._ptr_physics: Optional[int] = None
+        self._handle_graphics: Optional[int] = None
+        self._ptr_graphics: Optional[int] = None
+        self._handle_static: Optional[int] = None
+        self._ptr_static: Optional[int] = None
+
+        self._override_physics: Optional[SPageFilePhysics] = None
+        self._override_graphics: Optional[SPageFileGraphic] = None
+        self._override_static: Optional[SPageFileStatic] = None
+
         self.mmap_physics = None
         self.mmap_graphics = None
         self.mmap_static = None
-
-        self.physics: Optional[SPageFilePhysics] = None
-        self.graphics: Optional[SPageFileGraphic] = None
-        self.static: Optional[SPageFileStatic] = None
 
         self.connected = False
         self._cached_car_model = ""
@@ -187,6 +221,127 @@ class ACSharedMemoryReader:
 
         self.last_packet_id = -1
         self.last_packet_change_time = 0.0
+
+    @property
+    def physics(self) -> Optional[SPageFilePhysics]:
+        return self.read_physics_snapshot()
+
+    @physics.setter
+    def physics(self, value: Optional[SPageFilePhysics]):
+        self._override_physics = value
+
+    @property
+    def graphics(self) -> Optional[SPageFileGraphic]:
+        return self.read_graphics_snapshot()
+
+    @graphics.setter
+    def graphics(self, value: Optional[SPageFileGraphic]):
+        self._override_graphics = value
+
+    @property
+    def static(self) -> Optional[SPageFileStatic]:
+        return self.read_static_snapshot()
+
+    @static.setter
+    def static(self, value: Optional[SPageFileStatic]):
+        self._override_static = value
+
+    def read_physics_snapshot(self) -> Optional[SPageFilePhysics]:
+        """
+        Reads a thread-safe snapshot of physics telemetry via from_buffer_copy.
+        Verifies packetId invariance before and after copying to prevent torn reads.
+        """
+        if self._override_physics is not None:
+            return self._override_physics
+        if not self._ptr_physics:
+            return None
+        try:
+            sz = ctypes.sizeof(SPageFilePhysics)
+            snapshot = None
+            for _ in range(3):
+                pkt_before = ctypes.c_int32.from_address(self._ptr_physics).value
+                raw_bytes = ctypes.string_at(self._ptr_physics, sz)
+                snapshot = SPageFilePhysics.from_buffer_copy(raw_bytes)
+                if snapshot.packetId == pkt_before:
+                    return snapshot
+            return snapshot
+        except Exception as e:
+            logger.debug(f"Error reading physics snapshot: {e}")
+            return None
+
+    def read_graphics_snapshot(self) -> Optional[SPageFileGraphic]:
+        """
+        Reads a thread-safe snapshot of graphics telemetry via from_buffer_copy.
+        Verifies packetId invariance before and after copying to prevent torn reads.
+        """
+        if self._override_graphics is not None:
+            return self._override_graphics
+        if not self._ptr_graphics:
+            return None
+        try:
+            sz = ctypes.sizeof(SPageFileGraphic)
+            snapshot = None
+            for _ in range(3):
+                pkt_before = ctypes.c_int32.from_address(self._ptr_graphics).value
+                raw_bytes = ctypes.string_at(self._ptr_graphics, sz)
+                snapshot = SPageFileGraphic.from_buffer_copy(raw_bytes)
+                if snapshot.packetId == pkt_before:
+                    return snapshot
+            return snapshot
+        except Exception as e:
+            logger.debug(f"Error reading graphics snapshot: {e}")
+            return None
+
+    def read_static_snapshot(self) -> Optional[SPageFileStatic]:
+        """
+        Reads a thread-safe snapshot of static vehicle data via from_buffer_copy.
+        """
+        if self._override_static is not None:
+            return self._override_static
+        if not self._ptr_static:
+            return None
+        try:
+            sz = ctypes.sizeof(SPageFileStatic)
+            raw_bytes = ctypes.string_at(self._ptr_static, sz)
+            return SPageFileStatic.from_buffer_copy(raw_bytes)
+        except Exception as e:
+            logger.debug(f"Error reading static snapshot: {e}")
+            return None
+
+    def _open_shared_mapping(self, tagname: str, size: int) -> Tuple[Optional[int], Optional[int]]:
+        """
+        Safely opens an existing Windows shared memory mapping via OpenFileMappingW.
+        Never creates phantom pagefile allocations if Assetto Corsa is not running.
+        Returns (handle, base_address) or (None, None).
+        """
+        if not _OpenFileMappingW or not _MapViewOfFile:
+            return None, None
+        try:
+            handle = _OpenFileMappingW(FILE_MAP_READ, False, tagname)
+            if not handle:
+                return None, None
+            ptr = _MapViewOfFile(handle, FILE_MAP_READ, 0, 0, size)
+            if not ptr:
+                if _CloseHandle:
+                    _CloseHandle(handle)
+                return None, None
+            return handle, ptr
+        except Exception as e:
+            logger.debug(f"Failed to open shared mapping '{tagname}': {e}")
+            return None, None
+
+    def _close_shared_mapping(self, handle: Optional[int], ptr: Optional[int]):
+        """Unmaps view and closes handle for a shared memory object."""
+        if ptr and _UnmapViewOfFile:
+            try:
+                _UnmapViewOfFile(ptr)
+            except Exception:
+                pass
+        if handle and _CloseHandle:
+            try:
+                _CloseHandle(handle)
+            except Exception:
+                pass
 
     @property
     def car_model(self) -> str:
@@ -275,50 +430,71 @@ class ACSharedMemoryReader:
 
     def _try_map_graphics(self) -> bool:
         """Attempts to map acpmf_graphics if not already mapped."""
-        if self.graphics is not None:
+        if self._override_graphics is not None or self._ptr_graphics:
             return True
-        try:
-            self.mmap_graphics = mmap.mmap(0, ctypes.sizeof(SPageFileGraphic), "acpmf_graphics")
-            self.graphics = SPageFileGraphic.from_buffer(self.mmap_graphics)
+        h, ptr = self._open_shared_mapping("acpmf_graphics", ctypes.sizeof(SPageFileGraphic))
+        if h and ptr:
+            self._handle_graphics = h
+            self._ptr_graphics = ptr
             return True
-        except Exception:
-            self.graphics = None
-            return False
+        return False
 
     def _try_map_static(self) -> bool:
         """Attempts to map acpmf_static if not already mapped."""
-        if self.static is not None:
+        if self._override_static is not None or self._ptr_static:
             return True
-        try:
-            self.mmap_static = mmap.mmap(0, ctypes.sizeof(SPageFileStatic), "acpmf_static")
-            self.static = SPageFileStatic.from_buffer(self.mmap_static)
+        h, ptr = self._open_shared_mapping("acpmf_static", ctypes.sizeof(SPageFileStatic))
+        if h and ptr:
+            self._handle_static = h
+            self._ptr_static = ptr
             return True
-        except Exception:
-            self.static = None
-            return False
+        return False
 
     def connect(self) -> bool:
-        """Maps AC shared memory files into ctypes structures. Returns True on success."""
-        try:
-            self.mmap_physics = mmap.mmap(0, ctypes.sizeof(SPageFilePhysics), "acpmf_physics")
-            self.physics = SPageFilePhysics.from_buffer(self.mmap_physics)
-
-            self._try_map_graphics()
-            self._try_map_static()
-
-            self.connected = True
-            logger.debug(f"Mapped AC Shared Memory files (Car: {self.car_model or 'None'}, Max RPM: {self.max_rpm}). Waiting for telemetry...")
+        """
+        Attempts to open Assetto Corsa shared memory files via Windows OpenFileMappingW.
+        Returns True on success, or False if AC is not running (preventing phantom pagefile allocations).
+        """
+        if self.connected and (self._ptr_physics or self._override_physics):
             return True
-        except Exception:
+
+        h, ptr = self._open_shared_mapping("acpmf_physics", ctypes.sizeof(SPageFilePhysics))
+        if not h or not ptr:
             self.connected = False
             return False
+
+        self._handle_physics = h
+        self._ptr_physics = ptr
+
+        self._try_map_graphics()
+        self._try_map_static()
+
+        self.connected = True
+        logger.debug(f"Mapped AC Shared Memory files (Car: {self.car_model or 'None'}, Max RPM: {self.max_rpm}). Waiting for telemetry...")
+        return True
 
     def close(self):
         """Closes all active memory-mapped file handles and resets structures."""
         self.connected = False
-        self.physics = None
-        self.graphics = None
-        self.static = None
+        self._override_physics = None
+        self._override_graphics = None
+        self._override_static = None
+
+        if self._ptr_physics or self._handle_physics:
+            self._close_shared_mapping(self._handle_physics, self._ptr_physics)
+            self._handle_physics = None
+            self._ptr_physics = None
+
+        if self._ptr_graphics or self._handle_graphics:
+            self._close_shared_mapping(self._handle_graphics, self._ptr_graphics)
+            self._handle_graphics = None
+            self._ptr_graphics = None
+
+        if self._ptr_static or self._handle_static:
+            self._close_shared_mapping(self._handle_static, self._ptr_static)
+            self._handle_static = None
+            self._ptr_static = None
+
         for m in (self.mmap_physics, self.mmap_graphics, self.mmap_static):
             if m:
                 try:
@@ -328,6 +504,7 @@ class ACSharedMemoryReader:
         self.mmap_physics = None
         self.mmap_graphics = None
         self.mmap_static = None
+
         self._cached_car_model = ""
         self._adaptive_max_rpm = 0
         self._cached_max_power = 0.0
@@ -341,14 +518,18 @@ class ACSharedMemoryReader:
         Returns True only if Assetto Corsa is actively sending physics updates.
         Verifies packetId increments and checks that the session status is AC_LIVE (status == 2).
         """
-        if not self.connected or not self.physics:
+        phys = self.physics
+        if not self.connected or not phys:
             if not self.connect():
+                return False
+            phys = self.physics
+            if not phys:
                 return False
 
         # Attempt to map missing structures if they were delayed during game load
-        if self.graphics is None:
+        if self._ptr_graphics is None and self._override_graphics is None:
             self._try_map_graphics()
-        if self.static is None:
+        if self._ptr_static is None and self._override_static is None:
             self._try_map_static()
 
         # Track car model changes and log when a new car is loaded
@@ -358,14 +539,15 @@ class ACSharedMemoryReader:
             logger.info(f"Assetto Corsa active car: '{current_car}' (Max RPM: {self.max_rpm})")
 
         try:
-            current_pkt = int(self.physics.packetId)
+            current_pkt = int(phys.packetId)
             now = time.time()
 
             # 1. AC session status check (graphics.status):
             # 0 = AC_OFF, 1 = AC_REPLAY, 2 = AC_LIVE, 3 = AC_PAUSE
-            if self.graphics:
+            gfx = self.graphics
+            if gfx:
                 try:
-                    status = int(self.graphics.status)
+                    status = int(gfx.status)
                     if status != 2:
                         return False
                 except Exception:
