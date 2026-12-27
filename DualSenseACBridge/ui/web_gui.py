@@ -13,14 +13,17 @@ from PIL import Image
 import pystray
 from pystray import MenuItem as item
 
-from ..controller.dualsense import DualSenseController, CONN_USB, CONN_BT
+from ..controller.dualsense import DualSenseController, CONN_USB, CONN_BT, CONN_DISCONNECTED
+from ..controller.keyboard_emulator import KeyboardEmulator
 from ..ac_integration.receiver import TelemetryReceiver
-from ..config import Config
+from ..config import Config, DEFAULT_CONFIG
 from .i18n import (
     LANG_EN, DEFAULT_LANG, t, CONFIG_SECTIONS, CONFIG_ITEMS
 )
 
 logger = logging.getLogger("DualSenseACBridge.WebGUI")
+
+VIGEMBUS_URL = "https://github.com/nefarius/ViGEmBus/releases/latest"
 
 
 def get_asset_path(filename: str) -> str:
@@ -103,27 +106,44 @@ class BridgeAPI:
 
     def save_config(self, config_dict: dict):
         """Save configuration dictionary and apply immediately to active devices."""
-        for k, v in config_dict.items():
-            valid, err = self._app.config.validate_key(k, v)
-            if not valid:
-                logger.error(f"[UI CONFIG REJECTED] {err}")
-                return {"success": False, "error": err}
-        for k, v in config_dict.items():
-            self._app.config.data[k] = v
-        self._app.config.save()
-        self._app.apply_live_config()
-        return {"success": True}
+        if not isinstance(config_dict, dict):
+            return self._reject("Invalid settings data.")
+        # The UI echoes the whole config file, which may still hold keys of older versions.
+        return self._save({k: v for k, v in config_dict.items() if k in DEFAULT_CONFIG})
 
     def save_single_key(self, key: str, value):
         """Save a single configuration key and apply live."""
-        valid, err = self._app.config.validate_key(key, value)
-        if not valid:
-            logger.error(f"[UI CONFIG REJECTED] {err}")
-            return {"success": False, "error": err}
-        self._app.config.data[key] = value
-        self._app.config.save()
+        return self._save({key: value})
+
+    def _save(self, values: dict):
+        """Validate and persist settings all-or-nothing, then apply them live."""
+        if "key_binds" in values:
+            err = self._check_key_binds(values["key_binds"])
+            if err:
+                return self._reject(err)
+        ok, err = self._app.config.update_many(values)
+        if not ok:
+            return self._reject(err)
         self._app.apply_live_config()
         return {"success": True}
+
+    def _check_key_binds(self, binds) -> str:
+        """Return an error for a new bind that cannot be pressed, or an empty string."""
+        if not isinstance(binds, dict):
+            return ""  # Config validation reports the type error
+        stored = self._app.config.get("key_binds") or {}
+        for button, key in binds.items():
+            # An unusable bind saved by an older version must not block saving everything else.
+            if not key or stored.get(button) == key:
+                continue
+            if not KeyboardEmulator.normalize_key(key):
+                return f"Key '{key}' cannot be used for a keyboard bind."
+        return ""
+
+    @staticmethod
+    def _reject(err: str) -> dict:
+        logger.error(f"[UI CONFIG REJECTED] {err}")
+        return {"success": False, "error": err or "Settings could not be saved."}
 
     def toggle_service(self):
         """Toggle bridge processing state between active and paused."""
@@ -159,7 +179,7 @@ class BridgeAPI:
     def open_vigembus_download(self):
         """Open official ViGEmBus download page in default browser."""
         import webbrowser
-        url = "https://vigembusdriver.com/"
+        url = VIGEMBUS_URL
         logger.info(f"[UI] Opening ViGEmBus download link: {url}")
         try:
             webbrowser.open(url)
@@ -180,7 +200,6 @@ class BridgeAPI:
 
     def check_haptic_status(self):
         """Read-only diagnostic check of DualSense audio device configuration."""
-        from ..controller.dualsense import CONN_BT, CONN_DISCONNECTED
         if self._app.controller.conn_type == CONN_BT:
             return self._app.get_haptic_status()
 
@@ -191,7 +210,7 @@ class BridgeAPI:
                 pass
 
         engine = getattr(self._app.receiver, "audio_engine", None)
-        if engine and not engine.is_active and self._app.controller.conn_type != CONN_DISCONNECTED:
+        if self._app.is_active and engine and not engine.is_active and self._app.controller.conn_type != CONN_DISCONNECTED:
             try:
                 engine.ensure_started(force_retry=True)
             except Exception:
@@ -222,7 +241,6 @@ class BridgeAPI:
 
     def run_haptic_wizard(self):
         """Attempt to enable DualSense device and apply 4-channel format."""
-        from ..controller.dualsense import CONN_BT
         if self._app.controller.conn_type == CONN_BT:
             return {
                 "format_ok": False,
@@ -234,21 +252,32 @@ class BridgeAPI:
         try:
             from ..haptics.audio_setup import (
                 enable_dualsense_endpoint_com,
+                set_dualsense_format_com,
+                dualsense_endpoint_damaged,
                 check_dualsense_audio_status,
                 run_elevated_setup,
                 _set_volume_pycaw,
             )
 
-            # 1. First try non-elevated COM enable (no UAC dialog needed for simple enable!)
-            com_ok = enable_dualsense_endpoint_com()
-            st = check_dualsense_audio_status()
-            logger.info(f"[UI] Initial COM enable: {com_ok}, status: {st}")
+            def is_ready(st):
+                return st.get("device_found") and not st.get("device_disabled") and st.get("is_4ch")
 
-            # If device is now active and already 4-channel, ensure volume is 100% and start engine
-            if st.get("device_found") and not st.get("device_disabled") and st.get("is_4ch"):
+            # 1. First try the non-elevated COM route (no UAC dialog needed)
+            com_ok = enable_dualsense_endpoint_com()
+            # Properties damaged by earlier app versions can only be repaired by the elevated worker
+            damaged = dualsense_endpoint_damaged()
+            st = check_dualsense_audio_status()
+            if not damaged and not is_ready(st):
+                format_ok = set_dualsense_format_com()
+                st = check_dualsense_audio_status()
+                logger.info(f"[UI] COM format change: {format_ok}")
+            logger.info(f"[UI] COM enable: {com_ok}, damaged: {damaged}, status: {st}")
+
+            # If device is now active and 4-channel, ensure volume is 100% and start engine
+            if not damaged and is_ready(st):
                 vol_ok, name = _set_volume_pycaw(1.0)
                 engine = getattr(self._app.receiver, "audio_engine", None)
-                if engine and not engine.is_active:
+                if self._app.is_active and engine and not engine.is_active:
                     try:
                         engine.ensure_started(force_retry=True)
                     except Exception:
@@ -262,13 +291,13 @@ class BridgeAPI:
                     "error": None,
                 }
 
-            # 2. Otherwise run elevated setup for 4-channel registry format
+            # 2. Otherwise run elevated setup for registry repair and 4-channel format
             logger.info("[UI] Invoking run_elevated_setup...")
             res = run_elevated_setup()
             logger.info(f"[UI] run_elevated_setup completed: {res}")
             if res.get("format_ok") or res.get("device_enabled"):
                 engine = getattr(self._app.receiver, "audio_engine", None)
-                if engine:
+                if self._app.is_active and engine:
                     try:
                         engine.ensure_started(force_retry=True)
                     except Exception:
@@ -285,7 +314,6 @@ class BridgeAPI:
 
     def set_haptic_volume(self):
         """Set DualSense volume to 100% (no admin needed)."""
-        from ..controller.dualsense import CONN_BT
         if self._app.controller.conn_type == CONN_BT:
             return {"volume_ok": False, "error": "Not applicable over Bluetooth."}
         try:
@@ -303,80 +331,11 @@ class BridgeAPI:
     def start_diagnostics(self, mode: str):
         """mode: 'triggers' or 'gyro'"""
         logger.info(f"BridgeAPI.start_diagnostics called: mode={mode}")
-        self._app.diagnostics_mode = mode
-        
-        if mode == 'triggers':
-            # Ensure controller HID handle is active and connected
-            if not self._app.controller.dev:
-                logger.info("Diagnostics: Controller not connected, reconnecting...")
-                self._app.controller.connect()
-
-            self._app.controller.set_led(0, 150, 255)
-            # Continuous progressive force feedback (mode 1, start 0, strength 8)
-            self._app.controller.set_left_trigger(1, 0, 8)
-            self._app.controller.set_right_trigger(1, 0, 8)
-            self._app.controller.touch_telemetry()
-            
-            engine = getattr(self._app.receiver, "audio_engine", None)
-            audio_started = False
-            if engine:
-                try:
-                    audio_started = engine.ensure_started(force_retry=True)
-                    logger.info(f"Diagnostics: audio_engine.ensure_started -> {audio_started}, is_active={engine.is_active}")
-                except Exception as e:
-                    logger.warning(f"Could not start audio engine: {e}")
-            
-            haptic_status = self._app.get_haptic_status()
-            audio_ok = audio_started or (engine is not None and engine.is_active)
-            
-            def _trigger_test_loop():
-                logger.info("Started trigger diagnostics loop.")
-                while self._app.diagnostics_mode == 'triggers':
-                    self._app.controller.touch_telemetry()  # Prevent watchdog timeout!
-                    l2 = getattr(self._app.controller, 'state_l2', 0.0)
-                    r2 = getattr(self._app.controller, 'state_r2', 0.0)
-                    if engine and engine.is_active:
-                        engine.update_haptics(l2, r2, 120.0, 120.0)
-                    else:
-                        self._app.controller.set_rumble(int(l2 * 255), int(r2 * 255))
-                    time.sleep(0.016)
-                if engine and engine.is_active:
-                    engine.stop_all()
-                self._app.controller.set_rumble(0, 0)
-                self._app.controller.reset_effects()
-                logger.info("Trigger diagnostics loop finished.")
-                
-            threading.Thread(target=_trigger_test_loop, daemon=True).start()
-            return {
-                "status": "ok",
-                "mode": mode,
-                "audio_ok": audio_ok,
-                "haptic_status": haptic_status,
-            }
-        
-        elif mode == 'gyro':
-            self._app.controller.set_led(160, 32, 240)  # Violet/Purple for gyro
-            
-            def _gyro_watchdog_loop():
-                logger.info("Started gyro diagnostics loop.")
-                while self._app.diagnostics_mode == 'gyro':
-                    self._app.controller.touch_telemetry()
-                    time.sleep(0.05)
-                self._app.controller.reset_effects()
-                logger.info("Gyro diagnostics loop finished.")
-                
-            threading.Thread(target=_gyro_watchdog_loop, daemon=True).start()
-            
-        return {"status": "ok", "mode": mode}
+        return self._app.start_diagnostics(mode)
 
     def stop_diagnostics(self):
         logger.info("BridgeAPI.stop_diagnostics called")
-        self._app.diagnostics_mode = None
-        self._app.controller.reset_effects()
-        self._app.controller.set_rumble(0, 0)
-        engine = getattr(self._app.receiver, "audio_engine", None)
-        if engine and engine.is_active:
-            engine.stop_all()
+        self._app.stop_diagnostics()
         return {"status": "stopped"}
 
     def get_diagnostics_data(self):
@@ -385,6 +344,7 @@ class BridgeAPI:
         steer_out = float(getattr(ctrl.gyro, 'final_output', 0.0))
         max_angle = float(getattr(ctrl.gyro, 'max_steer_angle', 65.0))
         return {
+            "mode": self._app.diagnostics_mode,
             "l2": getattr(ctrl, 'state_l2', 0.0),
             "r2": getattr(ctrl, 'state_r2', 0.0),
             "steer_angle": round(steer_angle, 1),
@@ -410,8 +370,17 @@ class WebBridgeApp:
         self.is_active = True
         self._closing = False
         self.diagnostics_mode = None
+        self._diag_lock = threading.Lock()
+        self._diag_stop = None
+        self._diag_thread = None
+        self._service_lock = threading.Lock()
+        self._quit_lock = threading.Lock()
+        # Binds are already loaded into the emulator at startup; re-applying releases held keys.
+        self._applied_binds = dict(self.config.get("key_binds") or {})
         self.tray_icon = None
         self.window = None
+
+        self.receiver.on_game_closed = self._on_game_closed
 
         self.api = BridgeAPI(self)
         self._setup_tray()
@@ -425,8 +394,6 @@ class WebBridgeApp:
           - Controller connected + audio engine active → all OK
           - Controller connected + audio engine NOT active → needs setup
         """
-        from ..controller.dualsense import CONN_DISCONNECTED, CONN_BT
-
         ctrl_connected = self.controller.conn_type != CONN_DISCONNECTED
 
         if not ctrl_connected:
@@ -485,7 +452,7 @@ class WebBridgeApp:
 
             # If device is already active, 4-channel and enabled, auto-start audio engine right now!
             if result.get("device_found") and not result.get("device_disabled") and result.get("is_4ch"):
-                if engine and not engine.is_active:
+                if self.is_active and engine and not engine.is_active:
                     try:
                         started = engine.ensure_started(force_retry=True)
                         if started:
@@ -515,78 +482,169 @@ class WebBridgeApp:
         self._rebuild_tray_menu()
 
     def toggle_service(self) -> bool:
-        """Toggle telemetry processing and reset hardware states when pausing."""
-        self.is_active = not self.is_active
-        if self.is_active:
-            self.receiver.enable_triggers = self.config.get("enable_triggers", True)
-            self.receiver.enable_abs_vibration = self.config.get("enable_abs_vibration", True)
-            self.receiver.enable_audio_haptics = self.config.get("enable_audio_haptics", True)
-            self.receiver.enable_rgb = self.config.get("enable_rgb", True)
-            self.controller.enable_rgb = self.receiver.enable_rgb
-            self.controller.gyro.enabled = self.config.get("enable_gyro", True)
-            logger.info("Bridge service resumed by user.")
-        else:
-            self.receiver.enable_triggers = False
-            self.receiver.enable_audio_haptics = False
-            self.receiver.enable_rgb = False
-            self.controller.enable_rgb = False
-            self.controller.gyro.enabled = False
+        """Toggle the whole bridge: effects, virtual gamepad and keyboard binds."""
+        with self._service_lock:
+            self.is_active = not self.is_active
+            if self.is_active:
+                self.receiver.paused = False
+                self.controller.set_paused(False)
+                logger.info("Bridge service resumed by user.")
+            else:
+                self.receiver.paused = True
+                self.stop_diagnostics()
+                self.controller.set_paused(True)
+                engine = getattr(self.receiver, "audio_engine", None)
+                if engine and engine.is_active:
+                    engine.stop_all()
+                logger.info("Bridge service paused by user.")
+            return self.is_active
 
+    def start_diagnostics(self, mode: str) -> dict:
+        """Run the 'triggers' or 'gyro' test, replacing any test already running."""
+        if mode not in ("triggers", "gyro"):
+            return {"status": "error", "mode": mode, "error": f"Unknown test: {mode}"}
+
+        with self._diag_lock:
+            self._stop_diagnostics_locked()
+            if self._closing:
+                return {"status": "error", "mode": mode, "error": "Application is closing."}
+            if mode == "triggers" and not self.is_active:
+                return {"status": "error", "mode": mode, "error": t("diag_status_stopped", self.current_lang)}
+
+            result = {"status": "ok", "mode": mode}
+            engine = getattr(self.receiver, "audio_engine", None)
+            if mode == "triggers":
+                if self.controller.conn_type == CONN_DISCONNECTED:
+                    logger.info("Diagnostics: Controller not connected, reconnecting...")
+                    self.controller.connect()
+
+                audio_started = False
+                if engine:
+                    try:
+                        audio_started = engine.ensure_started(force_retry=True)
+                    except Exception as e:
+                        logger.warning(f"Could not start audio engine: {e}")
+                result["haptic_status"] = self.get_haptic_status()
+                result["audio_ok"] = bool(audio_started or (engine and engine.is_active))
+
+                # Set after the slow audio start, or the telemetry watchdog clears the effects.
+                self.controller.set_led(0, 150, 255)
+                # Continuous progressive force feedback (mode 1, start 0, strength 8)
+                self.controller.set_left_trigger(1, 0, 8)
+                self.controller.set_right_trigger(1, 0, 8)
+                self.controller.touch_telemetry()
+            else:
+                self.controller.set_led(160, 32, 240)  # Violet/Purple for gyro
+
+            self._diag_stop = threading.Event()
+            self._diag_thread = threading.Thread(
+                target=self._diagnostics_loop, args=(mode, self._diag_stop, engine), daemon=True
+            )
+            self.diagnostics_mode = mode
+            self._diag_thread.start()
+            return result
+
+    def _diagnostics_loop(self, mode: str, stop: threading.Event, engine):
+        """Keep the effects of one test alive until its own stop event is set."""
+        logger.info(f"Started {mode} diagnostics loop.")
+        interval = 0.016 if mode == "triggers" else 0.05
+        try:
+            while not stop.is_set():
+                self.controller.touch_telemetry()  # Prevent watchdog timeout!
+                if mode == "triggers":
+                    l2 = getattr(self.controller, "state_l2", 0.0)
+                    r2 = getattr(self.controller, "state_r2", 0.0)
+                    if engine and engine.is_active:
+                        engine.update_haptics(l2, r2, 120.0, 120.0)
+                    else:
+                        self.controller.set_rumble(int(l2 * 255), int(r2 * 255))
+                stop.wait(interval)
+        except Exception as e:
+            logger.warning(f"Diagnostics loop failed: {e}")
+        finally:
+            if mode == "triggers":
+                if engine and engine.is_active:
+                    engine.stop_all()
+                self.controller.set_rumble(0, 0)
             self.controller.reset_effects()
-            if self.receiver.audio_engine and self.receiver.audio_engine.is_active:
-                self.receiver.audio_engine.stop_all()
-            logger.info("Bridge service paused by user.")
-        return self.is_active
+            logger.info(f"{mode} diagnostics loop finished.")
+
+    def stop_diagnostics(self):
+        """Stop the running test, if any, and wait until its effects are cleared."""
+        with self._diag_lock:
+            self._stop_diagnostics_locked()
+
+    def _stop_diagnostics_locked(self):
+        self.diagnostics_mode = None
+        if self._diag_thread is None:
+            return
+        self._diag_stop.set()
+        self._diag_thread.join(timeout=1.0)
+        self._diag_thread = None
 
     def apply_live_config(self):
         """Synchronize in-memory config values with active controller and receiver modules."""
+        receiver, controller = self.receiver, self.controller
+        gyro, haptics = controller.gyro, receiver.haptic_processor
+
+        def lower(value):
+            return str(value).lower()
+
+        settings = [
+            ("enable_triggers", receiver, "enable_triggers", bool),
+            ("enable_abs_vibration", receiver, "enable_abs_vibration", bool),
+            ("enable_audio_haptics", receiver, "enable_audio_haptics", bool),
+            ("enable_rgb", receiver, "enable_rgb", bool),
+            ("enable_rgb", controller, "enable_rgb", bool),
+            ("enable_player_leds", receiver, "enable_player_leds", bool),
+            ("enable_player_leds", controller, "enable_player_leds", bool),
+            ("left_trigger_scale", receiver, "left_trigger_scale", float),
+            ("right_trigger_scale", receiver, "right_trigger_scale", float),
+            ("rgb_brightness_scale", receiver, "rgb_brightness_scale", float),
+            ("brake_wall_pos", receiver, "brake_wall_pos", int),
+            ("brake_wall_force", receiver, "brake_wall_force", int),
+            ("throttle_spring_force", receiver, "throttle_spring_force", int),
+            ("auto_exit_on_game_close", receiver, "auto_exit_on_game_close", bool),
+            ("haptic_master_gain", haptics, "master_gain", float),
+            ("haptic_kerb_gain", haptics, "kerb_gain", float),
+            ("haptic_lockup_gain", haptics, "lockup_gain", float),
+            ("haptic_drift_gain", haptics, "drift_gain", float),
+            ("haptic_gearshift_gain", haptics, "gearshift_gain", float),
+            ("haptic_ffb_gain", haptics, "ffb_gain", float),
+            ("brake_gamma", controller, "brake_gamma", float),
+            ("throttle_gamma", controller, "throttle_gamma", float),
+            ("controller_mode", controller, "controller_mode", lower),
+            ("enable_gyro", gyro, "enabled", bool),
+            ("gyro_max_angle", gyro, "max_steer_angle", lambda v: max(10.0, min(180.0, float(v)))),
+            ("gyro_deadzone", gyro, "deadzone", float),
+            ("gyro_gamma", gyro, "gamma", float),
+            ("gyro_scale", gyro, "gyro_scale", float),
+            ("gyro_invert", gyro, "invert_steer", bool),
+            ("gyro_stick_override", gyro, "stick_override", bool),
+            ("gyro_stick_override_threshold", gyro, "stick_override_threshold", float),
+            ("gyro_speed_sensitivity", gyro, "speed_sensitivity", float),
+            ("gyro_enable_speed_sensitivity", gyro, "enable_speed_sensitivity", bool),
+            ("gyro_axis", gyro, "gyro_axis", lower),
+            ("gyro_rate_invert", gyro, "gyro_rate_invert", bool),
+        ]
+        for key, target, attr, convert in settings:
+            try:
+                setattr(target, attr, convert(self.config.get(key, DEFAULT_CONFIG[key])))
+            except Exception as e:
+                logger.error(f"[LIVE CONFIG ERROR] Could not apply {key}: {e}")
+
         try:
-            self.receiver.enable_triggers = self.config.get("enable_triggers", True)
-            self.receiver.enable_abs_vibration = self.config.get("enable_abs_vibration", True)
-            self.receiver.enable_audio_haptics = self.config.get("enable_audio_haptics", True)
-            self.receiver.enable_rgb = self.config.get("enable_rgb", True)
-            self.controller.enable_rgb = self.receiver.enable_rgb
-            self.controller.enable_player_leds = self.config.get("enable_player_leds", True)
-
-            self.controller.gyro.enabled = self.config.get("enable_gyro", True)
-            max_gyro = max(10.0, min(180.0, float(self.config.get("gyro_max_angle", 65.0))))
-            self.controller.gyro.max_steer_angle = max_gyro
-            self.controller.gyro.deadzone = float(self.config.get("gyro_deadzone", 0.002))
-            self.controller.gyro.gamma = float(self.config.get("gyro_gamma", 1.0))
-            self.controller.gyro.invert_steer = bool(self.config.get("gyro_invert", False))
-            self.controller.gyro.stick_override = bool(self.config.get("gyro_stick_override", True))
-            self.controller.gyro.stick_override_threshold = float(self.config.get("gyro_stick_override_threshold", 0.20))
-            self.controller.gyro.speed_sensitivity = float(self.config.get("gyro_speed_sensitivity", 0.15))
-            self.controller.gyro.enable_speed_sensitivity = bool(self.config.get("gyro_enable_speed_sensitivity", True))
-            self.controller.gyro.gyro_axis = str(self.config.get("gyro_axis", "y")).lower()
-            self.controller.gyro.gyro_rate_invert = bool(self.config.get("gyro_rate_invert", False))
-            if hasattr(self.controller.gyro, "set_centering_tau"):
-                try:
-                    self.controller.gyro.set_centering_tau(self.config.get("gyro_centering_tau", 0.06))
-                except ValueError as e:
-                    logger.error(f"[LIVE CONFIG ERROR] Could not apply gyro_centering_tau: {e}")
-
-            self.receiver.left_trigger_scale = float(self.config.get("left_trigger_scale", 1.0))
-            self.receiver.right_trigger_scale = float(self.config.get("right_trigger_scale", 1.0))
-            self.receiver.rgb_brightness_scale = float(self.config.get("rgb_brightness_scale", 1.0))
-            self.receiver.haptic_processor.master_gain = float(self.config.get("haptic_master_gain", 1.8))
-            self.receiver.haptic_processor.kerb_gain = float(self.config.get("haptic_kerb_gain", 1.6))
-            self.receiver.haptic_processor.lockup_gain = float(self.config.get("haptic_lockup_gain", 1.5))
-            self.receiver.haptic_processor.drift_gain = float(self.config.get("haptic_drift_gain", 1.2))
-            self.receiver.haptic_processor.gearshift_gain = float(self.config.get("haptic_gearshift_gain", 1.5))
-            self.receiver.haptic_processor.ffb_gain = float(self.config.get("haptic_ffb_gain", 1.0))
-            self.receiver.auto_exit_on_game_close = bool(self.config.get("auto_exit_on_game_close", False))
-            
-            new_mode = str(self.config.get("controller_mode", "xinput")).lower()
-            if hasattr(self.controller, "controller_mode"):
-                self.controller.controller_mode = new_mode
-
-            key_binds = self.config.get("key_binds", {})
-            if hasattr(self.controller, "keyboard_emulator") and self.controller.keyboard_emulator:
-                self.controller.keyboard_emulator.update_binds(key_binds)
-                
+            gyro.set_centering_tau(self.config.get("gyro_centering_tau", DEFAULT_CONFIG["gyro_centering_tau"]))
         except Exception as e:
-            logger.warning(f"Error applying live settings: {e}")
+            logger.error(f"[LIVE CONFIG ERROR] Could not apply gyro_centering_tau: {e}")
+
+        try:
+            binds = dict(self.config.get("key_binds") or {})
+            if binds != self._applied_binds:
+                controller.keyboard_emulator.update_binds(dict(binds))
+                self._applied_binds = binds
+        except Exception as e:
+            logger.error(f"[LIVE CONFIG ERROR] Could not apply key_binds: {e}")
 
     def _setup_tray(self):
         """Initialize system tray icon with context menu."""
@@ -658,34 +716,29 @@ class WebBridgeApp:
         self.window.events.closing += self.on_window_closing
         webview.start(debug=False, private_mode=False)
 
+    def _on_game_closed(self):
+        """Called from the receiver thread, which quit_app has to wait for."""
+        if self.config.get("auto_exit_on_game_close"):
+            threading.Thread(target=self.quit_app, daemon=True).start()
+
     def quit_app(self):
-        """Stop controller, telemetry receiver, tray icon, and terminate process."""
-        if self._closing:
-            return
-        self._closing = True
+        """Stop telemetry receiver, controller, tray icon, and terminate process."""
+        with self._quit_lock:
+            if self._closing:
+                return
+            self._closing = True
         logger.info("Exiting DualSense AC Bridge...")
 
+        # The receiver stops before the controller so that it cannot set new effects after the reset.
+        steps = [self.stop_diagnostics, self.receiver.stop, self.controller.reset_effects, self.controller.stop]
         if self.tray_icon:
-            try:
-                self.tray_icon.stop()
-            except Exception:
-                pass
-
-        try:
-            self.controller.reset_effects()
-            self.controller.stop()
-        except Exception:
-            pass
-
-        try:
-            self.receiver.stop()
-        except Exception:
-            pass
-
+            steps.append(self.tray_icon.stop)
         if self.window:
+            steps.append(self.window.destroy)
+        for step in steps:
             try:
-                self.window.destroy()
-            except Exception:
-                pass
+                step()
+            except Exception as e:
+                logger.warning(f"Error during shutdown: {e}")
 
         os._exit(0)

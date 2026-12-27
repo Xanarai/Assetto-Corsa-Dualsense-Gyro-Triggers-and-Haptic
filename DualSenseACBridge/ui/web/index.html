@@ -321,6 +321,7 @@
         <div style="text-align: center; margin-bottom: 10px;">
           <button class="wizard-action-btn dismiss" onclick="clearCurrentBind()" style="padding: 6px 14px; font-size: 11px;">Clear Bind (Unbind)</button>
         </div>
+        <div id="kb-select-error" class="wizard-step-status" style="margin: 0 0 8px; color: #f87171;"></div>
         <div id="virtual-keyboard" class="virtual-keyboard">
           <!-- Populated by JS -->
         </div>
@@ -346,7 +347,7 @@
           <button id="haptic-alert-btn-settings" class="wizard-action-btn secondary" onclick="hapticAlertOpenSettings()">
             ⚙ Open Windows Sound Settings
           </button>
-          <button id="haptic-alert-btn-continue" class="wizard-action-btn dismiss" onclick="closeHapticAlert()">
+          <button id="haptic-alert-btn-continue" class="wizard-action-btn dismiss" onclick="closeHapticAlert(true)">
             Continue Anyway
           </button>
         </div>
@@ -445,6 +446,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

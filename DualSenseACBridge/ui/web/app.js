@@ -6,8 +6,6 @@ const state = {
   texts: {},
   showAdvanced: false,
   undoStack: [],
-  sliderStartVals: {},
-  entryStartVals: {},
   isActive: true,
   hapticStatus: null,
   lastCtrlConn: null,
@@ -56,14 +54,6 @@ async function initApp() {
 
     // Update haptic status UI (banner + settings badge)
     updateHapticUI();
-
-    // If device is disabled and controller is connected via USB, show alert modal once on startup
-    if (state.hapticStatus && state.hapticStatus.device_disabled && state.hapticStatus.ctrl_connected && state.lastCtrlConn === 'usb' && !state.hasShownInitialAudioAlert) {
-      state.hasShownInitialAudioAlert = true;
-      setTimeout(() => {
-        openHapticAlert();
-      }, 600);
-    }
 
     // Start live status polling loop
     startStatusPolling();
@@ -387,12 +377,9 @@ function renderSettingRow(item, isMasterEnabled) {
       valBadge.textContent = formatSliderValue(item, slider.value);
     });
 
-    slider.addEventListener('mousedown', () => {
-      state.sliderStartVals[item.key] = parseSliderValue(item, slider.value);
-    });
-
+    // state.config still holds the previous value here, for mouse and keyboard changes alike
     slider.addEventListener('change', () => {
-      const startVal = state.sliderStartVals[item.key];
+      const startVal = state.config[item.key];
       const endVal = parseSliderValue(item, slider.value);
       if (startVal !== undefined && Math.abs(startVal - endVal) > 1e-4) {
         recordUndo(item.key, startVal, endVal);
@@ -501,18 +488,17 @@ function renderSettingRow(item, isMasterEnabled) {
     input.value = currentVal !== undefined ? currentVal : '';
     input.disabled = !isMasterEnabled;
 
-    input.addEventListener('focus', () => {
-      state.entryStartVals[item.key] = input.value;
-    });
-
     input.addEventListener('blur', () => {
-      const oldVal = state.entryStartVals[item.key];
-      const newVal = input.value;
-      if (oldVal !== undefined && oldVal !== newVal) {
-        const parsedOld = item.type === 'int' ? parseInt(oldVal, 10) : oldVal;
-        const parsedNew = item.type === 'int' ? parseInt(newVal, 10) : newVal;
-        recordUndo(item.key, parsedOld, parsedNew);
-        state.config[item.key] = parsedNew;
+      const oldVal = state.config[item.key];
+      const newVal = item.type === 'int' ? parseInt(input.value, 10) : input.value;
+      if (Number.isNaN(newVal)) {
+        input.value = oldVal !== undefined ? oldVal : '';
+        showToast('Enter a whole number.', '#ef4444');
+        return;
+      }
+      if (oldVal !== newVal) {
+        if (oldVal !== undefined) recordUndo(item.key, oldVal, newVal);
+        state.config[item.key] = newVal;
       }
     });
 
@@ -598,16 +584,54 @@ function recordUndo(key, oldValue, newValue) {
   undoBtn.classList.add('active');
 }
 
-function triggerUndo() {
+let _undoBusy = false;
+
+async function triggerUndo() {
+  if (_undoBusy) return;
   if (!state.undoStack.length) {
     showToast(t('cfg_undo_empty'), '#a1a1aa');
     return;
   }
 
-  const { key, oldValue } = state.undoStack.pop();
+  const entry = state.undoStack.pop();
+  const { key, oldValue } = entry;
+  const currentValue = state.config[key];
   state.config[key] = oldValue;
+  showSettingValue(key, oldValue);
 
-  // Re-render row widget in DOM
+  // Push updated config to Python
+  if (window.pywebview && window.pywebview.api) {
+    _undoBusy = true;
+    let error = '';
+    try {
+      const res = await window.pywebview.api.save_single_key(key, oldValue);
+      if (!res || !res.success) error = (res && res.error) || 'Undo could not be saved.';
+    } catch (err) {
+      error = 'Error: ' + err;
+    } finally {
+      _undoBusy = false;
+    }
+    if (error) {
+      state.config[key] = currentValue;
+      showSettingValue(key, currentValue);
+      state.undoStack.push(entry);
+      showToast(error, '#ef4444');
+      return;
+    }
+  }
+
+  // Update button active state
+  if (!state.undoStack.length) {
+    document.getElementById('btn-undo').classList.remove('active');
+  }
+
+  const item = state.items.find(it => it.key === key);
+  const name = item ? getItemLabel(item) : key;
+  showToast(`${t('cfg_undo_done').replace('{name}', name)}`, '#38bdf8');
+}
+
+// Re-render row widget in DOM
+function showSettingValue(key, oldValue) {
   const item = state.items.find(it => it.key === key);
   const row = document.querySelector(`.setting-row[data-key="${key}"], .master-row[id="master-row-${key}"]`);
 
@@ -639,24 +663,12 @@ function triggerUndo() {
       if (input) input.value = oldValue;
     }
   }
-
-  // Update button active state
-  if (!state.undoStack.length) {
-    document.getElementById('btn-undo').classList.remove('active');
-  }
-
-  const name = item ? getItemLabel(item) : key;
-  showToast(`${t('cfg_undo_done').replace('{name}', name)}`, '#38bdf8');
-
-  // Push updated config to Python
-  if (window.pywebview && window.pywebview.api) {
-    window.pywebview.api.save_single_key(key, oldValue);
-  }
 }
 
 // Global Ctrl+Z Listener
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+  if (_keyboardSelectOpen) return;
+  if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyZ' || e.key.toLowerCase() === 'z')) {
     e.preventDefault();
     triggerUndo();
   }
@@ -666,8 +678,8 @@ async function saveConfig() {
   if (!window.pywebview || !window.pywebview.api) return;
   try {
     const res = await window.pywebview.api.save_config(state.config);
-    if (res && res.error) {
-      showToast(res.error, '#ef4444');
+    if (!res || !res.success) {
+      showToast((res && res.error) || 'Settings could not be saved.', '#ef4444');
       return;
     }
     if (state.config.controller_mode !== state.initialControllerMode) {
@@ -681,11 +693,14 @@ async function saveConfig() {
   }
 }
 
+let _toastTimer = null;
+
 function showToast(msg, color) {
   const toast = document.getElementById('cfg-toast');
   toast.textContent = msg;
   toast.style.color = color || '#22c55e';
-  setTimeout(() => {
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => {
     toast.textContent = '';
   }, 2400);
 }
@@ -818,7 +833,7 @@ async function openTest(mode) {
         }
       }
       if (state.hapticStatus && state.hapticStatus.needs_setup) {
-        openHapticAlert();
+        openHapticAlert(true);
         return;
       }
     }
@@ -861,12 +876,23 @@ async function _reallyStartTest(mode) {
         state.hapticStatus = res.haptic_status;
         updateHapticUI();
       }
+      if (res && res.status === 'error') {
+        showTriggerTestStopped(res.error);
+      }
     } catch (e) {
       console.error("start_diagnostics error:", e);
     }
   }
 
   pollDiagnostics();
+}
+
+function showTriggerTestStopped(msg) {
+  const badge = document.getElementById('diag-status-triggers-badge');
+  if (badge) {
+    badge.textContent = msg;
+    badge.className = 'status-badge red';
+  }
 }
 
 function getTriggerGradient(pct) {
@@ -897,6 +923,8 @@ async function pollDiagnostics() {
     try {
       const data = await window.pywebview.api.get_diagnostics_data();
       if (_activeTest === 'triggers') {
+        // The service can be stopped from the tray while the test is open
+        if (data.mode === null) showTriggerTestStopped(t('diag_status_stopped'));
         const l2 = Math.min(100, Math.max(0, (data.l2 || 0) * 100));
         const r2 = Math.min(100, Math.max(0, (data.r2 || 0) * 100));
         
@@ -1039,7 +1067,7 @@ async function pollStatus() {
         if (state.lastCtrlConn !== status.ctrl_conn || state.lastAudioActive !== status.audio_active) {
           state.lastCtrlConn = status.ctrl_conn;
           state.lastAudioActive = status.audio_active;
-          refreshHapticStatus();
+          refreshHapticStatus().then(maybeShowInitialAudioAlert);
           updateHapticUI();
         }
 
@@ -1235,10 +1263,22 @@ function updateHapticUI() {
 // HAPTIC ALERT MODAL
 // ─────────────────────────────────────────────────────────────────────────
 
-function openHapticAlert() {
+// Shown at most once, for the state found when the controller is first seen on USB
+function maybeShowInitialAudioAlert() {
+  if (state.initialAudioChecked || state.lastCtrlConn !== 'usb') return;
+  const hs = state.hapticStatus;
+  if (!hs || !hs.ctrl_connected) return;
+  state.initialAudioChecked = true;
+  if (hs.device_disabled) openHapticAlert();
+}
+
+let _alertBeforeTest = false;
+
+function openHapticAlert(beforeTest = false) {
   if (state.lastCtrlConn === 'bt') return; // NEVER show audio alert modal when on Bluetooth!
   const overlay = document.getElementById('haptic-alert-overlay');
   if (!overlay) return;
+  _alertBeforeTest = beforeTest;
 
   const hs = state.hapticStatus;
   const isDevDisabled = hs && hs.device_disabled;
@@ -1255,7 +1295,7 @@ function openHapticAlert() {
   }
   if (btnWiz) btnWiz.textContent = t('haptic_alert_btn_wizard');
   if (btnSet) btnSet.textContent = t('haptic_alert_btn_settings');
-  if (btnCont) btnCont.textContent = t('haptic_alert_btn_continue');
+  if (btnCont) btnCont.textContent = t(beforeTest ? 'haptic_alert_btn_continue' : 'haptic_alert_btn_dismiss');
 
   overlay.classList.remove('hidden');
   overlay.style.display = 'flex';
@@ -1268,7 +1308,7 @@ function closeHapticAlert(proceed = false) {
     overlay.classList.add('hidden');
     overlay.style.display = 'none';
   }
-  if (proceed && typeof _reallyStartTest === 'function') {
+  if (proceed && _alertBeforeTest) {
     _reallyStartTest('triggers');
   }
 }
@@ -1624,6 +1664,8 @@ async function refreshHapticStatus() {
   }
 }
 let currentBindingButton = null;
+let _keyboardSelectOpen = false;
+let _bindSaving = false;
 
 function openBindsModal() {
   document.getElementById('binds-modal-overlay').classList.remove('hidden');
@@ -1648,44 +1690,91 @@ function updateBindLabels() {
 function openKeyboardSelect(buttonName) {
   currentBindingButton = buttonName;
   document.getElementById('kb-select-title').textContent = 'Bind key for ' + buttonName;
+  document.getElementById('kb-select-error').textContent = '';
   document.getElementById('keyboard-select-overlay').classList.remove('hidden');
   buildVirtualKeyboard();
   
+  _keyboardSelectOpen = true;
   document.addEventListener('keydown', handlePhysicalKeyPress);
 }
 
 function closeKeyboardSelect() {
+  _keyboardSelectOpen = false;
   document.getElementById('keyboard-select-overlay').classList.add('hidden');
   document.removeEventListener('keydown', handlePhysicalKeyPress);
 }
 
+const KEY_CODE_NAMES = {
+  Escape: 'esc', Backquote: '`', Minus: '-', Equal: '=', Backspace: 'backspace',
+  Tab: 'tab', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  CapsLock: 'capslock', Semicolon: ';', Quote: "'", Enter: 'enter',
+  ShiftLeft: 'shift', ShiftRight: 'shift', Comma: ',', Period: '.', Slash: '/',
+  ControlLeft: 'ctrl', ControlRight: 'ctrl', MetaLeft: 'win', MetaRight: 'win',
+  AltLeft: 'alt', AltRight: 'alt', Space: 'space',
+  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+  Insert: 'insert', Delete: 'delete', Home: 'home', End: 'end',
+  PageUp: 'page up', PageDown: 'page down', ContextMenu: 'menu',
+  PrintScreen: 'print screen', ScrollLock: 'scroll lock', Pause: 'pause',
+  NumLock: 'num lock', NumpadAdd: 'num +', NumpadSubtract: 'num -',
+  NumpadMultiply: 'num *', NumpadDivide: 'num /', NumpadDecimal: 'decimal',
+  NumpadEnter: 'num enter'
+};
+
+// e.code is the physical key, so the result does not depend on the keyboard layout
+function keyNameFromEvent(e) {
+  const code = e.code || '';
+  if (KEY_CODE_NAMES[code]) return KEY_CODE_NAMES[code];
+  let m = /^Key([A-Z])$/.exec(code);
+  if (m) return m[1].toLowerCase();
+  m = /^Digit(\d)$/.exec(code);
+  if (m) return m[1];
+  m = /^Numpad(\d)$/.exec(code);
+  if (m) return 'num ' + m[1];
+  if (/^F\d{1,2}$/.test(code)) return code.toLowerCase();
+  return e.key === ' ' ? 'space' : (e.key || '').toLowerCase();
+}
+
 function handlePhysicalKeyPress(e) {
   e.preventDefault();
-  let key = e.key.toLowerCase();
-  // Handle spacebar which gives " " as key
-  if (key === ' ') key = 'space';
-  bindKeyToCurrent(key);
+  if (e.repeat) return;
+  bindKeyToCurrent(keyNameFromEvent(e));
 }
 
 function bindKeyToCurrent(key) {
   if (!currentBindingButton) return;
-  if (!state.config.key_binds) state.config.key_binds = {};
-  
-  state.config.key_binds[currentBindingButton] = key;
-  pywebview.api.save_single_key('key_binds', state.config.key_binds).then(() => {
-    updateBindLabels();
-    closeKeyboardSelect();
-  });
+  saveBinds({ ...(state.config.key_binds || {}), [currentBindingButton]: key });
 }
 
 function clearCurrentBind() {
   if (!currentBindingButton) return;
-  if (state.config.key_binds) {
-    delete state.config.key_binds[currentBindingButton];
-    pywebview.api.save_single_key('key_binds', state.config.key_binds).then(() => {
-      updateBindLabels();
-      closeKeyboardSelect();
-    });
+  const binds = { ...(state.config.key_binds || {}) };
+  if (!(currentBindingButton in binds)) {
+    closeKeyboardSelect();
+    return;
+  }
+  delete binds[currentBindingButton];
+  saveBinds(binds);
+}
+
+// The old binds stay in place until Python has accepted the new ones
+async function saveBinds(binds) {
+  if (_bindSaving) return;
+  _bindSaving = true;
+  const errorEl = document.getElementById('kb-select-error');
+  errorEl.textContent = '';
+  try {
+    const res = await window.pywebview.api.save_single_key('key_binds', binds);
+    if (!res || !res.success) {
+      errorEl.textContent = (res && res.error) || 'The bind could not be saved.';
+      return;
+    }
+    state.config.key_binds = binds;
+    updateBindLabels();
+    closeKeyboardSelect();
+  } catch (err) {
+    errorEl.textContent = 'Error: ' + err;
+  } finally {
+    _bindSaving = false;
   }
 }
 

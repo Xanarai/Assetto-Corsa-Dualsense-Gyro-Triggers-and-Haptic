@@ -1,7 +1,7 @@
 # DualSense AC Bridge
 
 [![GitHub Release](https://img.shields.io/badge/Assetto%20Corsa-DualSense%20Bridge-red?logo=playstation)](https://github.com/Xanarai/Assetto-Corsa-Dualsense-Gyro-Triggers-and-Haptic)
-[![ViGEmBus](https://img.shields.io/badge/Driver-ViGEmBus-blue)](https://vigembusdriver.com/)
+[![ViGEmBus](https://img.shields.io/badge/Driver-ViGEmBus-blue)](https://github.com/nefarius/ViGEmBus/releases/latest)
 [![UI](https://img.shields.io/badge/Interface-PyWebView-success)](#)
 [![Haptics](https://img.shields.io/badge/Haptics-Voice--Coil%20HD-purple)](#)
 
@@ -40,10 +40,12 @@ It bridges vehicle physics and telemetry directly into the gamepad, enabling ste
 * Go to the [Releases](https://github.com/Xanarai/Assetto-Corsa-Dualsense-Gyro-Triggers-and-Haptic/releases/latest) page on GitHub.
 * Download the latest `.zip` archive.
 * Extract the archive to any folder on your PC (e.g., your Desktop or Documents).
+* Settings are stored in `%LOCALAPPDATA%\DualSenseACBridge`.
+* **Updating:** settings of an older version kept beside the `.exe` are migrated on first start if you unpack the new version over the old one, or copy the old `config.json` next to the new `.exe`.
 
 ### 2. Install ViGEmBus Driver (Mandatory)
 The bridge creates a virtual Xbox 360 controller via the ViGEmBus system driver so Assetto Corsa can read smooth motion steering axes. Without this driver, the game will not detect input.
-* **Download:** [ViGEmBus Driver Website](https://vigembusdriver.com/)
+* **Download:** [ViGEmBus Releases on GitHub](https://github.com/nefarius/ViGEmBus/releases/latest)
 * Download and run `ViGEmBus_Setup_...exe` to complete the installation.
 
 ### 3. Connect via USB Cable ONLY
@@ -109,3 +111,15 @@ DualSense haptics utilize the gamepad's secondary audio channels (voice-coil act
    * **Service State:** `Running`
 4. (Optional) Open **«Diagnostics & Tests»** to verify trigger resistance and gyro steering angles.
 5. Launch **Assetto Corsa** and hit the track!
+
+---
+
+## Build from Source
+
+Requires Windows and Python 3.
+
+```
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+python build_exe.py
+```
