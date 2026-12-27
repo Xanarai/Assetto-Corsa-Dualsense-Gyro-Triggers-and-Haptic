@@ -5,8 +5,7 @@ gyroscope steering injection, and ViGEmBus virtual Xbox 360 controller emulation
 """
 
 import time
-import array
-import base64
+import zlib
 import threading
 import logging
 import struct
@@ -84,29 +83,10 @@ CONN_DISCONNECTED = 0
 CONN_USB = 1
 CONN_BT = 2
 
-_CRC_B64 = (
-    "je8C0hvfBaWhjgw8N74LS5Qrb9UCG2iiuEphOy56Zky/Z9ncKVfeq5MG1zIFNtBFpqO02zCTs6yKwro1HPK9Qun/tc9/z7K4xZ67IVOuvFbwO9jIZgvfv9xa1iZKatFR23duw"
-    "U1Habb3FmAvYSZnWMKzA8ZUgwSx7tINKHjiCl9Fz2zp0/9rnmmuYgf/nmVwXAsB7so7Bplwag8A5loId3dHt+fhd7CQWya5Cc0Wvn5ug9rg+LPdl0Li1A7U0tN5Id/b9Lfv3"
-    "IMNvtUam47SbTgbtvOuK7GEFHq4HYJKv2oTVwD6hWcHjT82DhSpBgljCpNt/Zyjaoom8mMTsMJkZB2u3qSLntnTMc/QSqf/1z0EarOjklq01CgLvU2+O7o6LyYFqrkWAt0D"
-    "RwtElXcMMzbiaK2g0m/aGoNmQ4yzYTR5vmm5745uzlXfZ1fD72AgYHoEvvZKA8lMGwpQ2isNJ0s2srfdBrXAZ1e8WfFnuy5S8t+wxMLYx36T0V7oo9Yp1Y6wn0O+t+j5775x"
-    "b9+5BsxK3Zhaetrv4CvTdnYb1AHnBmuRcTZs5stnZX9dV2II/sIGlmjyAeHSowh4RJMPD7GeB4InrgD1nf8JbAvPDhuoWmqFPmpt8oQ7ZGsSC2McgxbcjBUm2/uvd9JiOUfV"
-    "FZrSsYsM4rb8trO/ZSCDuBKtbLo/O1y9SIENtNEXPbOmtKjXOCKY0E+YydnWDvneoZ/kYTEJ1GZGs4Vv3yW1aKiGIAw2EBALQapBAtg8cQWvyXwNIl9MClXlHQPMcy0Eu9C4"
-    "YCVGiGdS/Nluy2rpabz79NYsbcTRW9eV2MJBpd+14jC7K3QAvFzOUbXFWGGysmVM1ATzfNNzSS3a6t8d3Z18iLkD6ri+dFDpt+3G2bCaV8QPCsH0CH17pQHk7ZUGk04AYg3Y"
-    "MGV6YmFs4/RRa5QBXGMZl2xkbi09bfe7DWqAGJgOHo6oCWk0+QDwoskHhzPUuBel5L9gH7W2+YmFsY4qENUQvCDSZwZx2/6QQdyJPS1mSasdYT4RTGinh3xv0CTpC06y2Qw5"
-    "CIgFoJ64AtcPpb1HmZW6MCPEs6m19LTeFmHQQIBR1zc6AN6urDDZ2Vk90VTPDdYjdVzfuuNs2M1A+bxT1sm7JGyYsr36qLXKa7UKWv2FDS1H1AS00eQDw3JxZ13kQWAqXhBp"
-    "s8ggbsT1DQhyYz0PBdlsBpxPXAHr7MlldXr5YgLAqGubVphs7MeF03xRtdQL6+Tdkn3U2uXeQb57SHG5DPIgsJVkELfikR2/bwctuBi9fLGBK0y29ojZ0mge6dUfpLjchjKI"
-    "2/GjlWRhNaVjFo/0ao8ZxG34ulEJZixhDhGWMAeIAAAA/w=="
-)
-_CRC_TABLE = array.array('I', base64.b64decode(_CRC_B64))
-
-
-def _compute_bt_crc(buf) -> int:
+def _compute_bt_crc(buf: bytes | bytearray | list[int]) -> int:
     """Computes the CRC32 checksum required by Bluetooth HID output report 0x31."""
-    res = 0xEADA2D49
-    res = _CRC_TABLE[(res & 0xFF) ^ 0xA2] ^ (res >> 8)
-    for i in range(74):
-        res = _CRC_TABLE[(res & 0xFF) ^ (buf[i] & 0xFF)] ^ (res >> 8)
-    return res
+    return zlib.crc32(b"\xA2" + bytes(buf[:74]))
+
 
 
 def build_trigger_bytes(mode: int, start_pos: int, strength: int, freq: int = 0) -> list:
@@ -758,6 +738,8 @@ class DualSenseController:
             return False
 
         return False
+
+    send_output_report = _write_report
 
     def start(self):
         """Starts background HID I/O polling thread."""
