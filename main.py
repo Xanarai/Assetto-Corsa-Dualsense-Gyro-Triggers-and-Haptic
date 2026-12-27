@@ -9,29 +9,100 @@ import time
 import argparse
 import logging
 import signal
+from logging.handlers import RotatingFileHandler
 
-# Configure UTF-8 encoding for console on Windows to handle symbols safely
-if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+# A windowed exe has no std streams; remember that before they are replaced below.
+HAS_CONSOLE = sys.stderr is not None
+
+
+def ensure_std_streams():
+    """Makes print(), argparse and logging safe without a console, and UTF-8 with one."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+        elif sys.platform == "win32":
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+ensure_std_streams()
 
 # Allow running directly from source tree without PYTHONPATH set
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# The elevated audio wizard relaunches this executable; handle it before the application stack loads
+if "--elevated-audio-worker" in sys.argv:
+    from DualSenseACBridge.haptics.audio_setup_worker import run_worker_main
+    sys.exit(run_worker_main())
+
 from DualSenseACBridge.controller.dualsense import DualSenseController
 from DualSenseACBridge.ac_integration.receiver import TelemetryReceiver
-from DualSenseACBridge.config import Config
+from DualSenseACBridge.config import Config, DEFAULT_CONFIG
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-)
 logger = logging.getLogger("DualSenseACBridge.Main")
+
+
+def setup_logging(config_dir: str):
+    """Logs to the console and to a small rotating file next to the user config."""
+    log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    logging.basicConfig(level=logging.INFO, format=log_format)
+    try:
+        log_dir = os.path.join(config_dir, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        handler = RotatingFileHandler(
+            os.path.join(log_dir, "bridge.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter(log_format))
+        logging.getLogger().addHandler(handler)
+    except OSError as e:
+        logger.warning(f"Could not create log file: {e}")
+
+
+def show_error_box(message: str):
+    """Shows a blocking native error dialog (MB_ICONERROR | MB_SETFOREGROUND)."""
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, "DualSense AC Bridge", 0x10 | 0x10000)
+    except Exception as e:
+        logger.error(f"Could not show error dialog: {e}")
+
+
+def fail_startup(message: str, gui: bool):
+    """Reports a fatal startup problem to the user and exits with code 1."""
+    logger.error(message)
+    if gui:
+        show_error_box(message)
+    else:
+        print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def start_receiver(receiver: TelemetryReceiver, gui: bool):
+    """Starts the telemetry receiver, falling back to the default address if the configured one is unusable."""
+    if receiver.start():
+        return
+    if receiver.start_error_kind == "bad_address":
+        host, port = DEFAULT_CONFIG["udp_host"], DEFAULT_CONFIG["udp_port"]
+        logger.warning(
+            f"Cannot listen on {receiver.host}:{receiver.port} ({receiver.start_error}). Falling back to {host}:{port}."
+        )
+        receiver.host, receiver.port = host, port
+        if receiver.start():
+            return
+    if receiver.start_error_kind == "port_in_use":
+        fail_startup(
+            f"UDP port {receiver.port} is already in use.\n\n"
+            "DualSense AC Bridge is probably already running (check the system tray), "
+            "or another telemetry application uses this port.", gui
+        )
+    fail_startup(
+        f"Could not start the telemetry receiver on {receiver.host}:{receiver.port}: {receiver.start_error}", gui
+    )
 
 
 def run_cli(controller: DualSenseController, receiver: TelemetryReceiver):
@@ -83,48 +154,46 @@ def main():
     parser.add_argument("--port", type=int, default=None, help="UDP port override (default from config: 6969)")
     args = parser.parse_args()
 
-    config = Config(os.path.join(BASE_DIR, "config.json"))
-    port = args.port or config.get("udp_port", 6969)
-    host = config.get("udp_host", "127.0.0.1")
+    setup_logging(os.path.dirname(os.path.abspath(Config.default_path())))
+    config = Config()
+    port = args.port or config.get("udp_port")
+    host = config.get("udp_host")
 
     controller = DualSenseController()
     receiver = TelemetryReceiver(controller, host=host, port=port)
-    receiver.left_trigger_scale = config.get("left_trigger_scale", 1.0)
-    receiver.right_trigger_scale = config.get("right_trigger_scale", 1.0)
-    receiver.rgb_brightness_scale = config.get("rgb_brightness_scale", 1.0)
-    receiver.enable_triggers = config.get("enable_triggers", True)
-    receiver.enable_abs_vibration = config.get("enable_abs_vibration", True)
-    receiver.enable_rgb = config.get("enable_rgb", True)
-    receiver.enable_audio_haptics = config.get("enable_audio_haptics", True)
-    receiver.haptic_processor.master_gain = float(config.get("haptic_master_gain", 1.0))
-    receiver.haptic_processor.kerb_gain = float(config.get("haptic_kerb_gain", 1.0))
-    receiver.haptic_processor.lockup_gain = float(config.get("haptic_lockup_gain", 1.0))
-    receiver.haptic_processor.drift_gain = float(config.get("haptic_drift_gain", 0.85))
-    receiver.haptic_processor.gearshift_gain = float(config.get("haptic_gearshift_gain", 0.8))
-    receiver.auto_exit_on_game_close = bool(config.get("auto_exit_on_game_close", True))
-    started = receiver.start()
-    if not started:
-        logger.info(f"Port {port} is already active (another instance running). Exiting cleanly.")
-        sys.exit(0)
+    receiver.left_trigger_scale = config.get("left_trigger_scale")
+    receiver.right_trigger_scale = config.get("right_trigger_scale")
+    receiver.rgb_brightness_scale = config.get("rgb_brightness_scale")
+    receiver.enable_triggers = config.get("enable_triggers")
+    receiver.enable_abs_vibration = config.get("enable_abs_vibration")
+    receiver.enable_rgb = config.get("enable_rgb")
+    receiver.enable_audio_haptics = config.get("enable_audio_haptics")
+    receiver.haptic_processor.master_gain = float(config.get("haptic_master_gain"))
+    receiver.haptic_processor.kerb_gain = float(config.get("haptic_kerb_gain"))
+    receiver.haptic_processor.lockup_gain = float(config.get("haptic_lockup_gain"))
+    receiver.haptic_processor.drift_gain = float(config.get("haptic_drift_gain"))
+    receiver.haptic_processor.gearshift_gain = float(config.get("haptic_gearshift_gain"))
+    receiver.auto_exit_on_game_close = bool(config.get("auto_exit_on_game_close"))
+    start_receiver(receiver, gui=not args.cli)
 
     controller.enable_rumble = False
-    controller.enable_rgb = config.get("enable_rgb", True)
-    controller.enable_player_leds = config.get("enable_player_leds", True)
-    controller.controller_mode = str(config.get("controller_mode", "xinput")).lower()
-    controller.keyboard_emulator.update_binds(config.get("key_binds", {}))
+    controller.enable_rgb = config.get("enable_rgb")
+    controller.enable_player_leds = config.get("enable_player_leds")
+    controller.controller_mode = str(config.get("controller_mode")).lower()
+    controller.keyboard_emulator.update_binds(config.get("key_binds"))
 
-    controller.gyro.enabled = config.get("enable_gyro", True)
-    controller.gyro.max_steer_angle = float(config.get("gyro_max_angle", 65.0))
-    controller.gyro.deadzone = float(config.get("gyro_deadzone", 0.002))
-    controller.gyro.gamma = float(config.get("gyro_gamma", 1.0))
-    controller.gyro.invert_steer = bool(config.get("gyro_invert", False))
-    controller.gyro.stick_override = bool(config.get("gyro_stick_override", True))
-    controller.gyro.stick_override_threshold = float(config.get("gyro_stick_override_threshold", 0.20))
-    controller.gyro.speed_sensitivity = float(config.get("gyro_speed_sensitivity", 0.15))
-    controller.gyro.enable_speed_sensitivity = bool(config.get("gyro_enable_speed_sensitivity", True))
+    controller.gyro.enabled = config.get("enable_gyro")
+    controller.gyro.max_steer_angle = float(config.get("gyro_max_angle"))
+    controller.gyro.deadzone = float(config.get("gyro_deadzone"))
+    controller.gyro.gamma = float(config.get("gyro_gamma"))
+    controller.gyro.invert_steer = bool(config.get("gyro_invert"))
+    controller.gyro.stick_override = bool(config.get("gyro_stick_override"))
+    controller.gyro.stick_override_threshold = float(config.get("gyro_stick_override_threshold"))
+    controller.gyro.speed_sensitivity = float(config.get("gyro_speed_sensitivity"))
+    controller.gyro.enable_speed_sensitivity = bool(config.get("gyro_enable_speed_sensitivity"))
 
-    controller.gyro.gyro_axis = str(config.get("gyro_axis", "y")).lower()
-    controller.gyro.gyro_rate_invert = bool(config.get("gyro_rate_invert", False))
+    controller.gyro.gyro_axis = str(config.get("gyro_axis")).lower()
+    controller.gyro.gyro_rate_invert = bool(config.get("gyro_rate_invert"))
 
     controller.start()
 
@@ -136,8 +205,16 @@ def main():
             app = WebBridgeApp(controller, receiver, config)
             app.run()
         except Exception as e:
-            logger.error(f"Failed to start GUI: {e}, falling back to CLI mode")
-            run_cli(controller, receiver)
+            if HAS_CONSOLE:
+                logger.exception(f"Failed to start GUI: {e}, falling back to CLI mode")
+                run_cli(controller, receiver)
+                return
+            # Without a console the CLI fallback would be an invisible process the user cannot stop
+            logger.exception("Failed to start GUI")
+            controller.reset_effects()
+            controller.stop()
+            receiver.stop()
+            fail_startup(f"The application window could not be opened: {e}", gui=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+# Runtime dependencies (Windows, Python 3.12)
+vgamepad==0.1.0
+hidapi==0.15.0
+keyboard==0.13.5
+sounddevice==0.5.5
+numpy==2.5.4
+pywebview==6.2.1
+pythonnet==3.1.0
+pystray==0.19.5
+Pillow==12.2.0
+psutil==7.2.2
+pycaw==20260921
+comtypes==1.4.17

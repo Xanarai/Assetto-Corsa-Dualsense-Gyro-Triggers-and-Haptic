@@ -12,8 +12,9 @@ assets/*.webp
 # Testing
 .pytest_cache/
 
-# Local configuration
+# Local configuration (config.default.json is the tracked template)
 config.json
+config.json.corrupt-*
 *backup*.json
 
 # Logs

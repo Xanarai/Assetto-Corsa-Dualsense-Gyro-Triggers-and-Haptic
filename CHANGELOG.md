@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-27
+
+### What's New
+
+#### More Reliable Steering
+* **Steering Without Gyro:** With gyroscope steering turned off, the left thumbstick now steers normally across its full range.
+* **Smoother Stick Override:** Moving from gyro to thumbstick steering blends gradually instead of jumping.
+* **Lasting Recentering:** Clicking the touchpad sets the current position as straight ahead until you click again. If the touchpad is bound to a keyboard key, it no longer recenters the steering.
+* **No More Stuck Steering:** Steering recovers by itself after a connection hiccup at large angles.
+* **Correct Stick Directions in DirectInput Mode:** Up and down on both thumbsticks are no longer swapped.
+
+#### More Accurate Haptics and Triggers
+* **Working Master Gain:** The Master Gain slider now controls the strength of all haptic effects, and 0 turns them off completely.
+* **Better Lockup and Wheelspin Detection:** Brake and throttle vibration now follow the actual speed of each wheel. The throttle trigger no longer vibrates just because traction control is enabled in the car.
+* **Red Flash on Lockup:** The lightbar flashes red when a wheel locks under braking.
+* **Gear Indicator:** The white LEDs under the touchpad now show the current gear directly from Assetto Corsa.
+* **Steadier Haptics:** Vibration no longer gets stuck or restarts without a reason.
+
+#### Safer Audio Setup
+* **Rebuilt Setup Wizard:** The haptic audio wizard now works in the packaged application, confirms that the 4-channel format is really active, and asks for administrator rights only when needed. It also repairs device settings damaged by the wizard in earlier versions.
+* **No Unexpected System Changes:** Starting the application never restarts Windows audio or changes system audio settings, apart from setting the controller's own haptic volume.
+
+#### Settings
+* **Settings Survive Updates:** Your settings are now stored in your Windows user profile. To keep them, unpack this version over the old one, or copy your old `config.json` next to the new `.exe` before the first start.
+* **Instant Apply:** Brake wall, throttle spring, trigger curve, and gyro scale changes take effect immediately after saving.
+* **Keyboard Binds:** Arrow keys, Alt Gr, and the Windows key can be bound from a physical keyboard, whatever keyboard layout is active.
+* **Exit When Game Closes:** This option now works in the application window. It stays open while the Assetto Corsa launcher or Content Manager is running. You can turn it off in Settings -> General.
+* **Full Stop:** The Stop button now pauses everything, including the virtual gamepad and keyboard binds.
+
+#### Good to Know
+* If your haptics feel weaker or stronger than before, adjust Master Gain in Settings -> Haptic Feedback, because this slider had no effect in earlier versions.
+* Version 1.2.0 was shipped with D-pad right bound to the F10 key. If you did not set this yourself, clear it in Settings -> Keyboard Binds.
+* The ViGEmBus driver is no longer bundled. Download it from its [official page](https://github.com/nefarius/ViGEmBus/releases/latest).
+
+---
+
 ## [1.2.0] - 2026-10-07
 
 ### What's New
