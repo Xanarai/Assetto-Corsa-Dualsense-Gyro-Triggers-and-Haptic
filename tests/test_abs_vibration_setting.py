@@ -150,6 +150,7 @@ class TestABSVibrationSetting(unittest.TestCase):
         phys.brake = 0.4
         phys.abs = 1.0  # Equipped in AC, but not locked up
         phys.wheelSlip = (-0.02, -0.02, -0.01, -0.01)
+        phys.wheelAngularSpeed = (66.0, 66.0, 66.7, 66.7)  # 22.2 m/s on 0.33 m tyres, 1-2% slip
 
         hap_state = receiver.haptic_processor.process(phys, delta_t=0.016)
 

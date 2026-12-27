@@ -31,6 +31,55 @@ def _smoothstep(edge0, edge1, x):
     return t * t * (3.0 - 2.0 * t)
 
 
+def _finite(val):
+    """float(val), raising ValueError for NaN / infinity."""
+    val = float(val)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError("non-finite telemetry value")
+    return val
+
+
+DEFAULT_TYRE_RADIUS = 0.33  # metres
+MIN_SLIP_SPEED = 5.0 / 3.6  # m/s
+
+
+def _tyre_radius(tyre_radii, index):
+    try:
+        radius = _finite(tyre_radii[index])
+    except (TypeError, ValueError, IndexError, KeyError, OverflowError):
+        return DEFAULT_TYRE_RADIUS
+    return radius if 0.1 <= radius <= 1.0 else DEFAULT_TYRE_RADIUS
+
+
+def compute_slip_ratios(physics_obj, tyre_radii=None):
+    """
+    Signed longitudinal slip per wheel (FL, FR, RL, RR): (omega * r - v) / v.
+
+    Negative = locking (-1.0 is a fully locked wheel), positive = spinning.
+    Returns None below 5 km/h or when the telemetry is unusable.
+    """
+    try:
+        omegas = [_finite(w) for w in list(physics_obj.wheelAngularSpeed)[:4]]
+        if len(omegas) < 4:
+            return None
+        velocity = [_finite(c) for c in list(getattr(physics_obj, "localVelocity", None) or [])[:3]]
+        if len(velocity) == 3 and any(velocity):
+            speed = abs(velocity[2])
+        else:
+            speed = abs(_finite(getattr(physics_obj, "speedKmh", 0.0))) / 3.6
+        brake = _finite(getattr(physics_obj, "brake", 0.0))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+    if speed < MIN_SLIP_SPEED:
+        return None
+    # Four exact zeros without braking mean the field is not populated, not four locked wheels
+    if not any(omegas) and brake <= 0.05:
+        return None
+    # abs(): in reverse both the wheels and the car move backwards
+    return [(abs(omegas[i]) * _tyre_radius(tyre_radii, i) - speed) / speed for i in range(4)]
+
+
 class HapticTelemetryState(object):
     """Encapsulates computed spatial haptic outputs for audio synthesis & HID rumble."""
 
@@ -49,6 +98,7 @@ class HapticTelemetryState(object):
         ffb_l=0.0,
         ffb_r=0.0,
         ffb_rack=0.0,
+        slip_ratios=None,
     ):
         self.left_amp = float(_clamp(left_amp, 0.0, 1.0))
         self.right_amp = float(_clamp(right_amp, 0.0, 1.0))
@@ -65,10 +115,28 @@ class HapticTelemetryState(object):
         self.ffb_l = float(ffb_l)
         self.ffb_r = float(ffb_r)
         self.ffb_rack = float(ffb_rack)
+        self.slip_ratios = list(slip_ratios) if slip_ratios else [0.0, 0.0, 0.0, 0.0]
 
         # Legacy aliases for receiver.py compatibility
         self.abs_l = self.lockup_l
         self.abs_r = self.lockup_r
+
+    def audio_layers(self, master_gain):
+        """Arguments for HapticAudioEngine.update_layers, scaled by master_gain and clamped to [0, 1]."""
+        try:
+            gain = max(0.0, _finite(master_gain))
+        except (TypeError, ValueError, OverflowError):
+            gain = 0.0
+        return {
+            "kerb_l": _clamp(self.kerb_l * gain, 0.0, 1.0),
+            "kerb_r": _clamp(self.kerb_r * gain, 0.0, 1.0),
+            "drift": _clamp(self.drift * gain, 0.0, 1.0),
+            "gear_shift": _clamp(self.gear_shift * gain, 0.0, 1.0),
+            "lockup_l": _clamp(self.lockup_l * gain, 0.0, 1.0),
+            "lockup_r": _clamp(self.lockup_r * gain, 0.0, 1.0),
+            "ffb_l": _clamp(self.ffb_l * gain, 0.0, 1.0),
+            "ffb_r": _clamp(self.ffb_r * gain, 0.0, 1.0),
+        }
 
     def to_dict(self):
         return {
@@ -127,25 +195,23 @@ class HapticTelemetryProcessor(object):
         # Gear shift impulse duration (seconds)
         self.gearshift_impulse_duration = 0.06  # 60ms pulse
 
-        self.last_time = None
-        self.prev_suspension_travel = None  # FL, FR, RL, RR (None on init to prevent 1st frame kerb spike)
-        self.prev_suspension_vel = [0.0, 0.0, 0.0, 0.0]
-        self.prev_gear = 0
-        self.prev_final_ff = 0.0
-        self.gearshift_timer = 0.0  # Countdown for gear shift impulse
-        self.last_state = HapticTelemetryState()
+        self.reset()
 
     def reset(self):
         """Resets state histories and zero-reference timestamps."""
         self.last_time = None
-        self.prev_suspension_travel = None
-        self.prev_suspension_vel = [0.0, 0.0, 0.0, 0.0]
-        self.prev_gear = 0
-        self.prev_final_ff = 0.0
-        self.gearshift_timer = 0.0
+        self.prev_gear = None  # None = unknown; AC uses 0=R, 1=N, 2=1st
+        self._clear_motion_history()
         self.last_state = HapticTelemetryState()
 
-    def process(self, physics_obj, delta_t=None, in_kerb_l=0.0, in_kerb_r=0.0):
+    def _clear_motion_history(self):
+        """Forgets derivative inputs so the next frame cannot produce a false spike."""
+        self.prev_suspension_travel = None  # FL, FR, RL, RR
+        self.prev_suspension_vel = [0.0, 0.0, 0.0, 0.0]
+        self.prev_final_ff = None
+        self.gearshift_timer = 0.0  # Countdown for gear shift impulse
+
+    def process(self, physics_obj, delta_t=None, in_kerb_l=0.0, in_kerb_r=0.0, tyre_radii=None):
         """
         Processes a single Assetto Corsa physics telemetry frame.
 
@@ -154,11 +220,12 @@ class HapticTelemetryProcessor(object):
             delta_t: Frame delta time in seconds (calculated if None)
             in_kerb_l: External left kerb / rumble input [0.0, 1.0]
             in_kerb_r: External right kerb / rumble input [0.0, 1.0]
+            tyre_radii: Tyre radii in metres (FL, FR, RL, RR), 0.33 when unknown
 
         Returns:
             HapticTelemetryState with synthesized channel amplitudes and target frequencies.
         """
-        now = time.time()
+        now = time.perf_counter()
         if delta_t is None:
             if self.last_time is None:
                 dt = 0.016
@@ -167,25 +234,30 @@ class HapticTelemetryProcessor(object):
         else:
             dt = delta_t
 
+        if math.isnan(dt):
+            dt = 0.016
+        is_gap = dt > 0.1
         dt = _clamp(dt, 0.001, 0.1)
         self.last_time = now
 
         if physics_obj is None:
+            self._clear_motion_history()
             self.last_state = HapticTelemetryState()
             return self.last_state
 
         try:
-            speed_kmh = float(getattr(physics_obj, "speedKmh", 0.0))
-            brake = float(getattr(physics_obj, "brake", 0.0))
+            speed_kmh = _finite(getattr(physics_obj, "speedKmh", 0.0))
+            brake = _finite(getattr(physics_obj, "brake", 0.0))
             gear = int(getattr(physics_obj, "gear", 0))
-            final_ff = float(getattr(physics_obj, "finalFF", 0.0))
-            abs_sys = float(getattr(physics_obj, "abs", 0.0))
+            final_ff = _finite(getattr(physics_obj, "finalFF", 0.0))
 
-            raw_travel = list(getattr(physics_obj, "suspensionTravel", [0.0, 0.0, 0.0, 0.0]))
-            raw_slips = list(getattr(physics_obj, "wheelSlip", [0.0, 0.0, 0.0, 0.0]))
+            raw_travel = [_finite(v) for v in getattr(physics_obj, "suspensionTravel", [0.0, 0.0, 0.0, 0.0])]
+            raw_slips = [_finite(v) for v in getattr(physics_obj, "wheelSlip", [0.0, 0.0, 0.0, 0.0])]
             # Prefer localVelocity for drift, fallback to velocity
-            raw_vel = list(getattr(physics_obj, "localVelocity", getattr(physics_obj, "velocity", [0.0, 0.0, 0.0])))
+            raw_vel = [_finite(v) for v in getattr(physics_obj, "localVelocity", getattr(physics_obj, "velocity", [0.0, 0.0, 0.0]))]
         except Exception:
+            self._clear_motion_history()
+            self.last_state = HapticTelemetryState()
             return self.last_state
 
         if len(raw_travel) < 4:
@@ -195,15 +267,20 @@ class HapticTelemetryProcessor(object):
         if len(raw_vel) < 3:
             raw_vel = [0.0, 0.0, 0.0]
 
-        if self.prev_suspension_travel is None:
-            self.prev_suspension_travel = list(raw_travel)
-
         # Zero vibration when vehicle is stationary
         if speed_kmh < 3.0:
-            self.prev_suspension_travel = list(raw_travel)
+            self._clear_motion_history()
             self.prev_gear = gear
             self.last_state = HapticTelemetryState()
             return self.last_state
+
+        # Differences across a gap would turn into a false kerb or steering jolt
+        if is_gap:
+            self._clear_motion_history()
+        if self.prev_suspension_travel is None:
+            self.prev_suspension_travel = list(raw_travel)
+        if self.prev_final_ff is None:
+            self.prev_final_ff = final_ff
 
         # 1. Kerb / Rumble Strips (suspension velocity derivative)
         susp_vel = [0.0, 0.0, 0.0, 0.0]
@@ -227,31 +304,15 @@ class HapticTelemetryProcessor(object):
         lockup_l = 0.0
         lockup_r = 0.0
 
+        slip_ratios = compute_slip_ratios(physics_obj, tyre_radii)
+
         if brake > 0.05 and speed_kmh > 5.0:
+            # The sign of AC's wheelSlip is undocumented: only a negative value is taken as lockup
+            slips = [min(raw_slips[i], slip_ratios[i] if slip_ratios else 0.0, 0.0) for i in range(4)]
+
             # Per-side lockup: FL+RL (left), FR+RR (right)
-            min_left_slip = min(raw_slips[0], raw_slips[2])
-            min_right_slip = min(raw_slips[1], raw_slips[3])
-
-            abs_bonus = 0.05 if abs_sys > 0.0 else 0.0  # Lower threshold when ABS is active
-
-            left_locked = min_left_slip < (self.lockup_slip_threshold + abs_bonus)
-            right_locked = min_right_slip < (self.lockup_slip_threshold + abs_bonus)
-
-            if left_locked:
-                severity = _smoothstep(
-                    abs(self.lockup_slip_threshold + abs_bonus),
-                    abs(self.lockup_slip_max),
-                    abs(min_left_slip)
-                )
-                lockup_l = severity * self.lockup_gain
-
-            if right_locked:
-                severity = _smoothstep(
-                    abs(self.lockup_slip_threshold + abs_bonus),
-                    abs(self.lockup_slip_max),
-                    abs(min_right_slip)
-                )
-                lockup_r = severity * self.lockup_gain
+            lockup_l = self._lockup_severity(min(slips[0], slips[2])) * self.lockup_gain
+            lockup_r = self._lockup_severity(min(slips[1], slips[3])) * self.lockup_gain
 
         # 3. Drift / Oversteer (body slip angle beta from velocity vector)
         drift_amp = 0.0
@@ -282,7 +343,7 @@ class HapticTelemetryProcessor(object):
         # 4. Gear Shift Impulse (transient decay on gear change)
         gear_shift_amp = 0.0
 
-        if gear != self.prev_gear and self.prev_gear != 0 and gear != 0:
+        if self.prev_gear is not None and gear != self.prev_gear:
             self.gearshift_timer = self.gearshift_impulse_duration
         self.prev_gear = gear
 
@@ -380,5 +441,9 @@ class HapticTelemetryProcessor(object):
             ffb_l=ffb_l,
             ffb_r=ffb_r,
             ffb_rack=ffb_rack,
+            slip_ratios=slip_ratios,
         )
         return self.last_state
+
+    def _lockup_severity(self, slip):
+        return _smoothstep(abs(self.lockup_slip_threshold), abs(self.lockup_slip_max), -slip)
