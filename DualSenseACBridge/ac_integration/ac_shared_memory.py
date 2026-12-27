@@ -458,6 +458,7 @@ class ACSharedMemoryReader:
         if self.connected and (self._ptr_physics or self._override_physics):
             return True
 
+        self._release_mappings()
         h, ptr = self._open_shared_mapping("acpmf_physics", ctypes.sizeof(SPageFilePhysics))
         if not h or not ptr:
             self.connected = False
@@ -473,13 +474,8 @@ class ACSharedMemoryReader:
         logger.debug(f"Mapped AC Shared Memory files (Car: {self.car_model or 'None'}, Max RPM: {self.max_rpm}). Waiting for telemetry...")
         return True
 
-    def close(self):
-        """Closes all active memory-mapped file handles and resets structures."""
-        self.connected = False
-        self._override_physics = None
-        self._override_graphics = None
-        self._override_static = None
-
+    def _release_mappings(self):
+        """Unmaps every view and closes every handle that is still open."""
         if self._ptr_physics or self._handle_physics:
             self._close_shared_mapping(self._handle_physics, self._ptr_physics)
             self._handle_physics = None
@@ -494,6 +490,15 @@ class ACSharedMemoryReader:
             self._close_shared_mapping(self._handle_static, self._ptr_static)
             self._handle_static = None
             self._ptr_static = None
+
+    def close(self):
+        """Closes all active memory-mapped file handles and resets structures."""
+        self.connected = False
+        self._override_physics = None
+        self._override_graphics = None
+        self._override_static = None
+
+        self._release_mappings()
 
         for m in (self.mmap_physics, self.mmap_graphics, self.mmap_static):
             if m:
