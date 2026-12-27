@@ -17,9 +17,7 @@ It bridges vehicle physics and telemetry directly into the gamepad, enabling ste
 
 * **Precision Gyroscope Steering**:
   * Steer your car smoothly by rotating the gamepad in your hands like a real racing wheel.
-  * Jitter filtering with smooth deadzone transitions (no center snapping).
   * Speed sensitivity scaling to keep the vehicle calm and stable on high-speed straights.
-  * **Stick Override**: instant counter-steering recovery using the physical left thumbstick whenever you need to catch a slide!
 * **Adaptive Triggers (L2 / R2)**:
   * **Brake Resistance (L2)**: progressive hydraulic pedal firmness with a solid resistance wall.
   * **ABS Vibration**: distinct tactile kicking pulsations when anti-lock brakes engage.
@@ -33,11 +31,6 @@ It bridges vehicle physics and telemetry directly into the gamepad, enabling ste
 * **Telemetry Lighting (RGB & LEDs)**:
   * Dynamic lightbar color transitions reflecting engine RPM and flashing on wheel lockup.
   * 5 white player LEDs beneath the touchpad indicate the current gear.
-* **Modern Interface**:
-  * Modern dark aesthetic UI.
-  * 1-Click interactive Audio Setup Wizard.
-  * Integrated Testing & Diagnostics panel for triggers and gyro calibration.
-  * Seamlessly minimizes to the Windows system tray during races.
 
 ---
 
@@ -58,7 +51,7 @@ The bridge creates a virtual Xbox 360 controller via the ViGEmBus system driver 
 > **Why is a USB cable required?**  
 > True HD voice-coil haptics require 4-channel audio output to the controller's internal actuators.  
 > **Windows only exposes the 4-channel Quadraphonic audio interface over a wired USB connection.**  
-> *(Bluetooth only supports trigger resistance and basic rumble, but not HD haptics).*
+> *(Bluetooth only supports gyroscope steering. Neither adaptive triggers nor haptic feedback are supported over Bluetooth).*
 
 ### 4. Disable Conflicting Software
 * **DS4Windows**: If installed, **fully close DS4Windows** to avoid double-input conflicts and exclusive device locks.
@@ -74,15 +67,7 @@ The bridge creates a virtual Xbox 360 controller via the ViGEmBus system driver 
 
 DualSense haptics utilize the gamepad's secondary audio channels (voice-coil actuators).
 
-### Option A: Built-in Setup Wizard (Recommended)
-1. Plug your DualSense in via USB and launch **DualSense AC Bridge**.
-2. Click **«Setup»** on the haptic status banner.
-3. The wizard will automatically configure 4-channel quadraphonic audio and set device volume to 100%.
-4. Accept the Windows UAC administrator prompt when requested.
-
----
-
-### Option B: Manual Configuration
+### Option A: Manual Configuration (Recommended)
 1. Press `Win + R`, type `mmsys.cpl` and press **Enter** (opens classic Sound Control Panel).
 2. Find **«Wireless Controller»** (DualSense):
    * If disabled, right-click -> **Enable**.
@@ -90,6 +75,17 @@ DualSense haptics utilize the gamepad's secondary audio channels (voice-coil act
 4. Right-click «Wireless Controller» -> **Properties** -> **Levels** -> set volume to **100%** (essential for maximum haptic power).
 5. Select «Wireless Controller» and click **Configure** (bottom-left):
    * Select **Quadraphonic (4 channels)** and complete the wizard.
+
+---
+
+### Option B: Built-in Setup Wizard (Experimental / Unstable)
+> [!WARNING]
+> The automated audio wizard may work unstably depending on Windows sound driver configurations. Configuring audio manually (Option A) is recommended.
+
+1. Plug your DualSense in via USB and launch **DualSense AC Bridge**.
+2. Click **«Setup»** on the haptic status banner.
+3. The wizard will attempt to automatically configure 4-channel quadraphonic audio and set device volume to 100%.
+4. Accept the Windows UAC administrator prompt when requested.
 
 ---
 
@@ -109,16 +105,7 @@ DualSense haptics utilize the gamepad's secondary audio channels (voice-coil act
 2. Launch **DualSense AC Bridge**.
 3. Check Dashboard statuses:
    * **Controller:** `DualSense (USB)` [Connected]
-   * **ViGEmBus Driver:** `Installed` [OK]
-   * **Haptics:** `Active` [OK]
-4. (Optional) Open **«Testing»** modal to verify trigger resistance and gyro steering angles.
+   * **Assetto Corsa:** `Waiting for game...` / `Connected`
+   * **Service State:** `Running`
+4. (Optional) Open **«Diagnostics & Tests»** to verify trigger resistance and gyro steering angles.
 5. Launch **Assetto Corsa** and hit the track!
-
----
-
-## Settings & Tips
-
-* **Max Steering Angle**: In the Settings tab, you can adjust the gyro steering lock angle (default 65°–90°). 65° is great for fast counter-steering in drift, while 80°–90° gives high precision in GT/formula racing.
-* **Stick Override**: If you lose control or spin out, you don't need to contort your wrists — simply push the physical left thumbstick, and control immediately defaults to the stick.
-* **System Tray**: Clicking the window close button minimizes the application to the Windows notification tray so it stays out of your way during gameplay. To exit completely, right-click the tray icon -> Exit.
-

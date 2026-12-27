@@ -34,3 +34,6 @@ venv/
 
 # Internal dev guidelines
 .agents/
+
+# Remediation & release plan
+REMEDIATION_PLAN.md
