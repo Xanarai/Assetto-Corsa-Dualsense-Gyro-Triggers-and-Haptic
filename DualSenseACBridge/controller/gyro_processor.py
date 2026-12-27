@@ -22,6 +22,19 @@ logger = logging.getLogger("DualSenseACBridge.GyroProcessor")
 ACCEL_SCALE_G = 8192.0
 GYRO_SCALE_DPS = 16.384
 
+# Recovery from missed rotation at steep angles, where the accelerometer is normally ignored
+STILL_RATE_DPS = 10.0
+STILL_G_TOLERANCE = 0.10
+RECOVERY_DWELL_S = 0.25
+RECOVERY_TAU_S = 0.15
+RECOVERY_MIN_ERROR_DEG = 25.0
+RECOVERY_MIN_ANGLE_DEG = 65.0
+# Below this share of gravity in the steering plane the roll angle is barely observable
+MIN_PLANE_GRAVITY = 0.64
+
+# Yaw has no gravity reference: drift is bled off by a slow decay towards the centre
+YAW_DECAY_TAU_S = 4.0
+
 
 class GyroProcessor:
     """Transforms raw DualSense accelerometer and gyroscope registers into racing steering input."""
@@ -54,11 +67,15 @@ class GyroProcessor:
         self.final_output: float = 0.0          # Normalized steering signal in [-1.0, 1.0]
 
         self.raw_accel_angle: float = 0.0
-        self.current_angle: float = 0.0         # Fused state angle
+        self.current_angle: float = 0.0         # Fused physical angle, independent of the user centre
+        self.center_offset: float = 0.0         # Physical angle treated as straight ahead
         self.total_g: float = 1.0               # Instantaneous 3D acceleration magnitude in G's
         self.gravity_weight: float = 1.0        # Gravity confidence factor [0.0, 1.0]
         self.is_initialized: bool = False
         self.touchpad_pressed_prev: bool = False
+        self._active_axis: Optional[str] = self.gyro_axis  # None while disabled
+        self._mismatch_time: float = 0.0
+        self._recovering: bool = False
         self.last_time: float = time.perf_counter()
 
     @staticmethod
@@ -104,10 +121,40 @@ class GyroProcessor:
         self.filtered_angle = 0.0
         self.final_output = 0.0
         self.current_angle = 0.0
+        self.center_offset = 0.0
+        self._mismatch_time = 0.0
+        self._recovering = False
         self.total_g = 1.0
         self.gravity_weight = 1.0
         self.is_initialized = False
         self.last_time = time.perf_counter()
+
+    def _update_recovery(self, raw_accel_angle: float, axis_accel_g: float, max_rate: float, dt: float) -> bool:
+        """
+        Detects that rotation was missed (e.g. Bluetooth stall) while at a steep angle.
+
+        The raw accelerometer angle expected at the current angle is compared with the measured one.
+        The expectation folds back beyond 90 degrees and shrinks when the steering axis is inclined,
+        so genuine steep holds agree with it.
+        """
+        still = max_rate < STILL_RATE_DPS and abs(self.total_g - 1.0) <= STILL_G_TOLERANCE
+        if not still or abs(self.current_angle) <= RECOVERY_MIN_ANGLE_DEG:
+            self._mismatch_time = 0.0
+            self._recovering = False
+            return False
+
+        if self._recovering:
+            self._recovering = abs(self.current_angle - raw_accel_angle) > 5.0
+            return self._recovering
+
+        plane_g = max(MIN_PLANE_GRAVITY, math.sqrt(max(0.0, 1.0 - axis_accel_g * axis_accel_g)))
+        expected = math.degrees(math.asin(math.sin(math.radians(self.current_angle)) * plane_g))
+        if abs(raw_accel_angle - expected) > RECOVERY_MIN_ERROR_DEG:
+            self._mismatch_time += dt
+        else:
+            self._mismatch_time = 0.0
+        self._recovering = self._mismatch_time >= RECOVERY_DWELL_S
+        return self._recovering
 
     def process_imu(
         self,
@@ -126,15 +173,19 @@ class GyroProcessor:
         Returns:
             Normalized steering value in range [-1.0, 1.0].
         """
-        if touchpad_clicked and not self.touchpad_pressed_prev:
-            self.current_angle = 0.0
-            self.filtered_angle = 0.0
-            logger.info("Touchpad clicked -> Recalibrated steering center to 0.0°")
+        recenter = touchpad_clicked and not self.touchpad_pressed_prev
         self.touchpad_pressed_prev = touchpad_clicked
 
         if not self.enabled:
+            self._active_axis = None
             self.final_output = 0.0
             return 0.0
+
+        axis = self.gyro_axis
+        if axis != self._active_axis:
+            # Re-enabled or switched to another axis: the old angle is meaningless
+            self.reset()
+            self._active_axis = axis
 
         now = time.perf_counter()
         dt = now - self.last_time
@@ -151,12 +202,17 @@ class GyroProcessor:
         self.total_g = total_accel_raw / ACCEL_SCALE_G
         self.gravity_weight = self.compute_gravity_weight(self.total_g)
 
-        # Compute absolute roll angle from gravity vector
-        yz_magnitude = math.sqrt(ay * ay + az * az)
-        if yz_magnitude > 10.0:
-            raw_accel_angle = -math.degrees(math.atan2(ax, yz_magnitude))
+        # Compute absolute tilt angle from gravity vector. Signs follow the (inverted) gyro rate below.
+        if axis == 'x':
+            tilt, rest, axis_accel = az, math.sqrt(ax * ax + ay * ay), ax
         else:
-            raw_accel_angle = -90.0 if ax > 0 else 90.0
+            tilt, rest, axis_accel = -ax, math.sqrt(ay * ay + az * az), ay
+        if axis == 'z':
+            raw_accel_angle = 0.0
+        elif rest > 10.0:
+            raw_accel_angle = math.degrees(math.atan2(tilt, rest))
+        else:
+            raw_accel_angle = -90.0 if tilt < 0 else 90.0
 
         self.raw_accel_angle = raw_accel_angle
 
@@ -171,12 +227,15 @@ class GyroProcessor:
             accel_angle = raw_accel_angle
 
         # Angular rate conversion from raw register value to degrees/second
-        if self.gyro_axis == 'x':
-            gyro_rate = float(gx_raw) / self.gyro_scale
-        elif self.gyro_axis == 'z':
-            gyro_rate = float(gz_raw) / self.gyro_scale
+        scale = self.gyro_scale
+        if not (math.isfinite(scale) and scale > 0.0):
+            scale = GYRO_SCALE_DPS
+        if axis == 'x':
+            gyro_rate = float(gx_raw) / scale
+        elif axis == 'z':
+            gyro_rate = float(gz_raw) / scale
         else:
-            gyro_rate = float(gy_raw) / self.gyro_scale
+            gyro_rate = float(gy_raw) / scale
             
         # Invert gyro rate if needed. DualSense hardware registers default to opposite signs
         # between accelerometer roll and gyroscope angular velocity.
@@ -225,11 +284,24 @@ class GyroProcessor:
         # (e.g. during gear shift haptics, road bumps, or motor vibrations).
         accel_weight = angle_weight * self.gravity_weight
 
-        effective_alpha = 1.0 - (1.0 - base_alpha) * accel_weight
-        self.current_angle = effective_alpha * (self.current_angle + gyro_angle_change) + (1.0 - effective_alpha) * accel_angle
+        if axis == 'z':
+            decay = math.exp(-dt / YAW_DECAY_TAU_S)
+            self.current_angle = self.center_offset + (self.current_angle - self.center_offset) * decay + gyro_angle_change
+        else:
+            max_rate = max(abs(gx_raw), abs(gy_raw), abs(gz_raw)) / scale
+            if self._update_recovery(raw_accel_angle, axis_accel / ACCEL_SCALE_G, max_rate, dt):
+                accel_angle = raw_accel_angle
+                base_alpha = RECOVERY_TAU_S / (RECOVERY_TAU_S + dt)
+                accel_weight = self.gravity_weight
+            effective_alpha = 1.0 - (1.0 - base_alpha) * accel_weight
+            self.current_angle = effective_alpha * (self.current_angle + gyro_angle_change) + (1.0 - effective_alpha) * accel_angle
+
+        if recenter:
+            self.center_offset = self.current_angle
+            logger.info(f"Touchpad clicked -> Steering center set to {self.center_offset:.1f}°")
 
         # Pass through fused angle directly without artificial smoothing lag
-        self.filtered_angle = self.current_angle
+        self.filtered_angle = self.current_angle - self.center_offset
 
         # Normalize angle against configured steering lock
         max_angle = max(10.0, self.max_steer_angle)

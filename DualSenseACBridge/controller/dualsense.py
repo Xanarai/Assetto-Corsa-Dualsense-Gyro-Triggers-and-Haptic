@@ -83,6 +83,17 @@ CONN_DISCONNECTED = 0
 CONN_USB = 1
 CONN_BT = 2
 
+# Seconds between attempts to recreate a failed virtual gamepad
+VIGEM_RETRY_INTERVAL = 5.0
+
+BUTTON_NAMES = (
+    "dpad_up", "dpad_right", "dpad_down", "dpad_left",
+    "square", "cross", "circle", "triangle",
+    "l1", "r1", "l2", "r2",
+    "share", "options", "l3", "r3",
+    "ps", "touchpad", "mute",
+)
+
 def _compute_bt_crc(buf: bytes | bytearray | list[int]) -> int:
     """Computes the CRC32 checksum required by Bluetooth HID output report 0x31."""
     return zlib.crc32(b"\xA2" + bytes(buf[:74]))
@@ -196,6 +207,8 @@ def build_trigger_bytes(mode: int, start_pos: int, strength: int, freq: int = 0)
 class DualSenseController:
     """HID controller management, force feedback synthesis, and virtual gamepad synchronizer."""
 
+    _bt_output_seq: int = 0
+
     def __init__(self):
         self.dev: Optional[hid.device] = None
         self.device_path: Optional[bytes] = None
@@ -221,7 +234,9 @@ class DualSenseController:
 
         self.running: bool = False
         self.lock = threading.Lock()
-        self._write_lock = threading.Lock()
+        # Connection lock: covers HID open/close/read/write, the virtual gamepad and input dispatch.
+        # Take it before self.lock, and never invoke on_state_change / on_disconnect while holding it.
+        self._write_lock = threading.RLock()
         self.worker_thread: Optional[threading.Thread] = None
 
         self.packets_sent: int = 0
@@ -232,6 +247,10 @@ class DualSenseController:
         self.gyro: GyroProcessor = GyroProcessor()
         self.virtual_gamepad: Optional[Any] = None
         self.virtual_gamepad_active: bool = False
+        self.paused: bool = False
+        self._next_pad_attempt: float = 0.0
+        self._pad_failure_logged: bool = False
+        self._last_bt_poke: float = 0.0
         self.vigem_ok: bool
         self.vigem_error: str
         self.vigem_ok, self.vigem_error = check_vigembus_driver()
@@ -262,18 +281,21 @@ class DualSenseController:
         self.state_gz: int = 0
         
         self.keyboard_emulator = KeyboardEmulator()
-        self.button_states = {
-            "dpad_up": False, "dpad_right": False, "dpad_down": False, "dpad_left": False,
-            "square": False, "cross": False, "circle": False, "triangle": False,
-            "l1": False, "r1": False, "l2": False, "r2": False,
-            "share": False, "options": False, "l3": False, "r3": False,
-            "ps": False, "touchpad": False, "mute": False
-        }
+        self.button_states = dict.fromkeys(BUTTON_NAMES, False)
 
     def _on_vgamepad_notification(self, client, target, large_motor, small_motor, led_number, user_data):
         """Callback for ViGEmBus XInput / DS4 rumble notifications (large_motor/small_motor: 0..255)."""
         self.game_rumble_left = float(large_motor) / 255.0
         self.game_rumble_right = float(small_motor) / 255.0
+
+    def _create_pad(self, pad_class):
+        """Creates a virtual gamepad and registers the rumble hook."""
+        pad = pad_class()
+        try:
+            pad.register_notification(callback_function=self._on_vgamepad_notification)
+        except Exception as ex:
+            logger.warning(f"Could not register rumble notification callback: {ex}")
+        return pad
 
     def _ensure_virtual_gamepad(self):
         """Initializes virtual gamepad (Xbox 360 for XInput, DualShock 4 for DirectInput) and registers rumble hook."""
@@ -281,55 +303,78 @@ class DualSenseController:
             self.vigem_ok = False
             self.vigem_error = "vgamepad module missing or failed to import"
             return
-        if self.virtual_gamepad is None:
-            mode = getattr(self, "controller_mode", "xinput").lower()
-            if mode == "directinput":
+        with self._write_lock:
+            if self.virtual_gamepad is not None or time.monotonic() < self._next_pad_attempt:
+                return
+            ds4_error = ""
+            pad = None
+            if self.controller_mode.lower() == "directinput":
                 try:
-                    self.virtual_gamepad = vg.VDS4Gamepad()
-                    try:
-                        self.virtual_gamepad.register_notification(callback_function=self._on_vgamepad_notification)
-                    except Exception as ex:
-                        logger.warning(f"Could not register DS4 rumble notification callback: {ex}")
-                    self.virtual_gamepad_active = True
-                    self.vigem_ok = True
-                    self.vigem_error = ""
-                    self.directinput_error = ""
-                    logger.info("Virtual DualShock 4 (DirectInput) controller initialized with Notification Hook.")
+                    pad = self._create_pad(vg.VDS4Gamepad)
+                    logger.info("Virtual DualShock 4 (DirectInput) controller initialized.")
                 except Exception as e:
-                    logger.warning(f"Could not initialize Virtual DualShock 4 (DirectInput): {e}. Falling back to VX360Gamepad.")
-                    self.directinput_error = str(e)
-                    try:
-                        self.virtual_gamepad = vg.VX360Gamepad()
-                        try:
-                            self.virtual_gamepad.register_notification(callback_function=self._on_vgamepad_notification)
-                        except Exception as ex:
-                            logger.warning(f"Could not register rumble notification callback: {ex}")
-                        self.virtual_gamepad_active = True
-                        self.vigem_ok = True
-                        self.vigem_error = f"DirectInput (DS4) error: {e}. Fallback to XInput active."
-                        logger.info("Fell back to Virtual Xbox 360 controller.")
-                    except Exception as ex2:
-                        self.virtual_gamepad = None
-                        self.virtual_gamepad_active = False
-                        self.vigem_ok = False
-                        self.vigem_error = str(ex2)
-            else:
+                    ds4_error = str(e)
+                    if not self._pad_failure_logged:
+                        logger.warning(f"Could not initialize Virtual DualShock 4 (DirectInput): {e}. Falling back to VX360Gamepad.")
+                self.directinput_error = ds4_error
+            if pad is None:
                 try:
-                    self.virtual_gamepad = vg.VX360Gamepad()
-                    try:
-                        self.virtual_gamepad.register_notification(callback_function=self._on_vgamepad_notification)
-                    except Exception as ex:
-                        logger.warning(f"Could not register rumble notification callback: {ex}")
-                    self.virtual_gamepad_active = True
-                    self.vigem_ok = True
-                    self.vigem_error = ""
-                    logger.info("Virtual Xbox 360 controller initialized with Rumble Hook.")
+                    pad = self._create_pad(vg.VX360Gamepad)
+                    logger.info("Virtual Xbox 360 controller initialized.")
                 except Exception as e:
-                    logger.warning(f"Could not initialize Virtual Xbox 360 controller: {e}")
-                    self.virtual_gamepad = None
-                    self.virtual_gamepad_active = False
-                    self.vigem_ok = False
-                    self.vigem_error = str(e)
+                    self._drop_virtual_gamepad(e)
+                    return
+            self.virtual_gamepad = pad
+            self.virtual_gamepad_active = True
+            self.vigem_ok = True
+            self.vigem_error = f"DirectInput (DS4) error: {ds4_error}. Fallback to XInput active." if ds4_error else ""
+
+    def _drop_virtual_gamepad(self, error: Exception):
+        """Discards a failed virtual gamepad and schedules a retry; the physical connection is unaffected."""
+        self.virtual_gamepad = None
+        self.virtual_gamepad_active = False
+        self.vigem_ok = False
+        self.vigem_error = str(error)
+        self.game_rumble_left = 0.0
+        self.game_rumble_right = 0.0
+        self._next_pad_attempt = time.monotonic() + VIGEM_RETRY_INTERVAL
+        if not self._pad_failure_logged:
+            self._pad_failure_logged = True
+            logger.warning(f"Virtual gamepad unavailable: {error}. Retrying every {VIGEM_RETRY_INTERVAL:.0f} s.")
+
+    def _neutralize_virtual_gamepad(self):
+        """Centers all axes and releases all buttons of the virtual gamepad."""
+        if self.virtual_gamepad:
+            try:
+                self.virtual_gamepad.reset()
+                self.virtual_gamepad.update()
+            except Exception as e:
+                self._drop_virtual_gamepad(e)
+
+    def set_paused(self, paused: bool):
+        """Pauses or resumes all outputs; HID input keeps being read for diagnostics."""
+        paused = bool(paused)
+        with self._write_lock:
+            if paused == self.paused:
+                return
+            self.paused = paused
+            self.keyboard_emulator.set_enabled(not paused)
+            if paused:
+                self._neutralize_virtual_gamepad()
+        if paused:
+            self.reset_effects()
+
+    def _select_steering(self, gyro_steer: float, stick_x: float) -> float:
+        """Picks gyro or stick steering, cross-fading above the override threshold."""
+        if not self.gyro.enabled:
+            return stick_x
+        if not self.gyro.stick_override:
+            return gyro_steer
+        # A full physical deflection reads 127/128 to the right, so the fade must end before that
+        end = min(self.gyro.stick_override_threshold + 0.15, 0.99)
+        start = min(self.gyro.stick_override_threshold, end - 0.01)
+        weight = max(0.0, min(1.0, (abs(stick_x) - start) / (end - start)))
+        return gyro_steer + (stick_x - gyro_steer) * weight
 
     def _sync_gamepad(
         self,
@@ -348,10 +393,7 @@ class DualSenseController:
         if not self.virtual_gamepad:
             return
 
-        if self.gyro.stick_override and abs(phys_lx) > self.gyro.stick_override_threshold:
-            final_steer = phys_lx
-        else:
-            final_steer = steer_x
+        final_steer = self._select_steering(steer_x, phys_lx)
 
         # Check which buttons are bound to keyboard keys so they can be blocked on virtual gamepad
         bound_buttons = self.keyboard_emulator.get_bound_buttons() if self.keyboard_emulator else set()
@@ -360,8 +402,9 @@ class DualSenseController:
 
         # 1. DirectInput (Virtual DualShock 4)
         if HAS_VGAMEPAD and vg and isinstance(self.virtual_gamepad, vg.VDS4Gamepad):
-            self.virtual_gamepad.left_joystick_float(x_value_float=final_steer, y_value_float=phys_ly)
-            self.virtual_gamepad.right_joystick_float(x_value_float=phys_rx, y_value_float=phys_ry)
+            # DS4 reports use 0 for stick up, opposite to XInput
+            self.virtual_gamepad.left_joystick_float(x_value_float=final_steer, y_value_float=-phys_ly)
+            self.virtual_gamepad.right_joystick_float(x_value_float=phys_rx, y_value_float=-phys_ry)
             self.virtual_gamepad.left_trigger_float(value_float=v_l2)
             self.virtual_gamepad.right_trigger_float(value_float=v_r2)
 
@@ -495,103 +538,101 @@ class DualSenseController:
         candidates.sort(key=lambda c: c[0], reverse=True)
         return [(path, conn_type, name, is_edge) for _, path, conn_type, name, is_edge in candidates]
 
-    def connect(self) -> bool:
-        """Opens HID connection to the highest-priority DualSense device candidate."""
-        if self.dev:
+    @staticmethod
+    def _notify(callback, name: str):
+        """Runs a user callback; must be called without the connection lock."""
+        if callback:
             try:
-                self.dev.close()
-            except Exception:
-                pass
-            self.dev = None
+                callback()
+            except Exception as ex:
+                logger.debug(f"Error in {name} hook: {ex}")
 
-        candidates = self.find_devices()
-        if not candidates:
-            if self.conn_type != CONN_DISCONNECTED:
+    def connect(self) -> bool:
+        """Opens HID connection to the highest-priority DualSense device candidate (no-op if connected)."""
+        with self._write_lock:
+            if self.dev:
+                return True
+            was_connected = self.conn_type != CONN_DISCONNECTED
+            connected = any(self._open_candidate(*candidate) for candidate in self.find_devices())
+            if not connected:
                 self.conn_type = CONN_DISCONNECTED
                 self.product_name = "Not Connected"
-                if self.on_state_change:
-                    try:
-                        self.on_state_change()
-                    except Exception:
-                        pass
-            return False
+        if connected or was_connected:
+            self._notify(self.on_state_change, "on_state_change")
+        return connected
 
-        for path, conn_type, name, is_edge in candidates:
-            try:
-                dev = hid.device()
-                dev.open_path(path)
+    def _open_candidate(self, path: bytes, conn_type: int, name: str, is_edge: bool) -> bool:
+        """Opens one HID device and prepares it for use. Requires the connection lock."""
+        dev = None
+        try:
+            dev = hid.device()
+            dev.open_path(path)
+            # Reads happen under the connection lock, so they must never block
+            dev.set_nonblocking(True)
+
+            # If Bluetooth, request feature report 0x05 to switch firmware into full 0x31 report mode with live IMU/triggers
+            if conn_type == CONN_BT:
                 try:
-                    dev.set_nonblocking(True)
+                    dev.get_feature_report(0x05, 64)
+                    logger.info("Activated full 0x31 report mode over Bluetooth via feature report 0x05.")
+                except Exception as ex:
+                    logger.debug(f"Could not request BT feature report 0x05: {ex}")
+
+            self.dev = dev
+            self.device_path = path
+            self.conn_type = conn_type
+            self.product_name = name
+            self.is_edge = is_edge
+            self._clear_effect_state()
+            if not self._transmit_report():
+                raise OSError("initial output report failed")
+        except Exception as e:
+            logger.debug(f"Could not open device candidate {path}: {e}")
+            self.dev = None
+            self.device_path = None
+            if dev is not None:
+                try:
+                    dev.close()
                 except Exception:
                     pass
-                self.dev = dev
-                self.device_path = path
-                self.conn_type = conn_type
-                self.product_name = name
-                self.is_edge = is_edge
-                logger.info(f"Connected to {name} via {'Bluetooth' if conn_type == CONN_BT else 'USB'}")
+            return False
 
-                # If Bluetooth, request feature report 0x05 to switch firmware into full 0x31 report mode with live IMU/triggers
-                if conn_type == CONN_BT:
-                    try:
-                        dev.get_feature_report(0x05, 64)
-                        logger.info("Activated full 0x31 report mode over Bluetooth via feature report 0x05.")
-                    except Exception as ex:
-                        logger.debug(f"Could not request BT feature report 0x05: {ex}")
-
-                self._ensure_virtual_gamepad()
-                self.reset_effects()
-                if self.on_state_change:
-                    try:
-                        self.on_state_change()
-                    except Exception:
-                        pass
-                return True
-            except Exception as e:
-                logger.debug(f"Could not open device candidate {path}: {e}")
-                continue
-
-        self.dev = None
-        self.conn_type = CONN_DISCONNECTED
-        return False
+        self.gyro.reset()
+        self._ensure_virtual_gamepad()
+        logger.info(f"Connected to {name} via {'Bluetooth' if conn_type == CONN_BT else 'USB'}")
+        return True
 
     def disconnect(self, reset: bool = True):
         """Resets controller state and closes HID handle."""
-        with self.lock:
-            self.motor_left = 0
-            self.motor_right = 0
-        if self.dev:
-            if reset:
+        self._disconnect(reset)
+
+    def _disconnect(self, reset: bool, only_dev=None):
+        """Closes the connection; with only_dev, does nothing if another handle has replaced it."""
+        with self._write_lock:
+            if only_dev is not None and self.dev is not only_dev:
+                return
+            if self.dev:
+                if reset:
+                    self._clear_effect_state()
+                    self._transmit_report()
                 try:
-                    self._send_reset_report()
+                    self.dev.close()
                 except Exception:
                     pass
-            try:
-                self.dev.close()
-            except Exception:
-                pass
-            self.dev = None
-        if self.virtual_gamepad:
-            try:
-                self.virtual_gamepad.reset()
-                self.virtual_gamepad.update()
-            except Exception:
-                pass
-        self.device_path = None
-        self.conn_type = CONN_DISCONNECTED
-        self.product_name = "Not Connected"
-        if self.keyboard_emulator:
+                self.dev = None
+            with self.lock:
+                self.motor_left = 0
+                self.motor_right = 0
+            self._neutralize_virtual_gamepad()
+            self.device_path = None
+            self.conn_type = CONN_DISCONNECTED
+            self.product_name = "Not Connected"
             self.keyboard_emulator.release_all()
-        if self.on_state_change:
-            try:
-                self.on_state_change()
-            except Exception:
-                pass
-        if self.on_disconnect:
-            try:
-                self.on_disconnect()
-            except Exception as ex:
-                logger.debug(f"Error in on_disconnect hook: {ex}")
+            self.button_states = dict.fromkeys(BUTTON_NAMES, False)
+            self.game_rumble_left = 0.0
+            self.game_rumble_right = 0.0
+        self._notify(self.on_state_change, "on_state_change")
+        self._notify(self.on_disconnect, "on_disconnect")
 
     def set_left_trigger(self, mode: int, start_pos: int, strength: int, freq: int = 0):
         """Updates left adaptive trigger profile."""
@@ -636,8 +677,8 @@ class DualSenseController:
         self.last_telemetry_time = time.time()
         self.telemetry_active = True
 
-    def _send_reset_report(self):
-        """Builds and dispatches zeroed state output report."""
+    def _clear_effect_state(self):
+        """Zeroes trigger, rumble and LED state without sending it."""
         with self.lock:
             self.left_trigger_data = build_trigger_bytes(0, 0, 0)
             self.right_trigger_data = build_trigger_bytes(0, 0, 0)
@@ -647,23 +688,31 @@ class DualSenseController:
             self.current_rgb = (0.0, 0.0, 0.0)
             self.led_rgb = (0, 0, 0)
             self.player_leds = 0
-        self._write_report()
 
     def reset_effects(self):
         """Clears all trigger resistance and LED effects."""
-        try:
-            self._send_reset_report()
-        except Exception:
-            pass
+        self._clear_effect_state()
+        self._write_report()
 
     def _write_report(self) -> bool:
         """
         Sends HID output report to controller.
+        A failed write closes the connection.
+        """
+        with self._write_lock:
+            dev = self.dev
+            if not dev:
+                return False
+            ok = self._transmit_report()
+        if not ok:
+            self._disconnect(reset=False, only_dev=dev)
+        return ok
+
+    def _transmit_report(self) -> bool:
+        """
+        Builds and writes the output report. Requires the connection lock and an open device.
         Uses report ID 0x02 (48 bytes) on USB, or report ID 0x31 (78 bytes + CRC32) on Bluetooth.
         """
-        if not self.dev:
-            return False
-
         with self.lock:
             lt = list(self.left_trigger_data)
             rt = list(self.right_trigger_data)
@@ -676,7 +725,7 @@ class DualSenseController:
             valid_flag0 = 0x04 | 0x08
             if self.enable_rumble:
                 valid_flag0 |= 0x01 | 0x02
-            valid_flag1 = 0x04 | 0x10 | 0x01 | 0x02
+            valid_flag1 = 0x04 | 0x10  # Lightbar and player LEDs only: 0x01/0x02 would take over the mic mute
 
             if self.conn_type == CONN_USB:
                 report = [0] * 48
@@ -692,20 +741,12 @@ class DualSenseController:
                 report[46] = rgb[1]
                 report[47] = rgb[2]
 
-                with self._write_lock:
-                    res = self.dev.write(bytes(report))
-                if res <= 0:
-                    logger.warning("HID write returned error; disconnecting device")
-                    self.disconnect(reset=False)
-                    return False
-                self.packets_sent += 1
-                return True
-
             elif self.conn_type == CONN_BT:
                 report = [0] * 78
                 report[0] = 0x31
-                report[1] = 0x02
+                report[1] = self._bt_output_seq << 4
                 report[2] = 0x10
+                self._bt_output_seq = (self._bt_output_seq + 1) & 0x0F
                 report[3] = valid_flag0
                 report[4] = valid_flag1
                 report[5] = mr
@@ -723,21 +764,18 @@ class DualSenseController:
                 report[76] = (crc >> 16) & 0xFF
                 report[77] = (crc >> 24) & 0xFF
 
-                with self._write_lock:
-                    res = self.dev.write(bytes(report))
-                if res <= 0:
-                    logger.warning("HID write returned error; disconnecting device")
-                    self.disconnect(reset=False)
-                    return False
-                self.packets_sent += 1
-                return True
+            else:
+                return False
+
+            if self.dev.write(bytes(report)) <= 0:
+                logger.warning("HID write returned error; disconnecting device")
+                return False
+            self.packets_sent += 1
+            return True
 
         except Exception as e:
             logger.warning(f"HID write failed: {e}")
-            self.disconnect(reset=False)
             return False
-
-        return False
 
     send_output_report = _write_report
 
@@ -758,16 +796,115 @@ class DualSenseController:
         if self.worker_thread:
             self.worker_thread.join(timeout=1.0)
         self.disconnect(reset=True)
-        if self.virtual_gamepad:
-            try:
-                self.virtual_gamepad.reset()
-                self.virtual_gamepad.update()
-            except Exception:
-                pass
+        with self._write_lock:
             self.virtual_gamepad = None
             self.virtual_gamepad_active = False
-        if self.keyboard_emulator:
-            self.keyboard_emulator.release_all()
+
+    def _handle_input_report(self, data):
+        """Decodes one HID input report and dispatches it. Requires the connection lock."""
+        report_id = data[0]
+        if self.conn_type == CONN_BT:
+            if report_id != 0x31:
+                # Basic 0x01 reports have another layout and no IMU: ask for full 0x31 reports instead
+                now = time.monotonic()
+                if now - self._last_bt_poke > 1.0:
+                    self._last_bt_poke = now
+                    try:
+                        self.dev.get_feature_report(0x05, 64)
+                    except Exception:
+                        pass
+                return
+            offset = 2
+        elif report_id == 0x01:
+            offset = 1
+        else:
+            return
+
+        motion_offset = offset + 15
+        if len(data) < motion_offset + 12:
+            return
+
+        raw_bytes = bytes(data)
+        gx, gy, gz, ax, ay, az = struct.unpack_from('<hhhhhh', raw_bytes, motion_offset)
+
+        phys_lx = (data[offset] - 128) / 128.0
+        phys_ly = -((data[offset + 1] - 128) / 128.0)
+        phys_rx = (data[offset + 2] - 128) / 128.0
+        phys_ry = -((data[offset + 3] - 128) / 128.0)
+        raw_l2 = data[offset + 4] / 255.0
+        raw_r2 = data[offset + 5] / 255.0
+
+        # Non-linear gamma curve modeling progressive pedal resistance
+        l2_norm = raw_l2 ** self.brake_gamma
+        r2_norm = raw_r2 ** self.throttle_gamma
+        self.last_l2 = l2_norm
+        self.last_r2 = r2_norm
+
+        # Save raw states for Diagnostics
+        self.state_l2 = raw_l2
+        self.state_r2 = raw_r2
+        self.state_ax = ax
+        self.state_ay = ay
+        self.state_az = az
+        self.state_gx = gx
+        self.state_gy = gy
+        self.state_gz = gz
+
+        b0 = data[offset + 7]
+        b1 = data[offset + 8]
+        b2 = data[offset + 9]
+        touchpad_click = bool(b2 & 0x02) and not self.keyboard_emulator.is_bound("touchpad")
+
+        steer_x = self.gyro.process_imu(
+            ax_raw=ax, ay_raw=ay, az_raw=az,
+            gx_raw=gx, gy_raw=gy, gz_raw=gz,
+            speed_kmh=self.speed_kmh,
+            touchpad_clicked=touchpad_click
+        )
+
+        if not self.paused:
+            if self.virtual_gamepad is None:
+                self._ensure_virtual_gamepad()
+            if self.virtual_gamepad:
+                try:
+                    self._sync_gamepad(
+                        steer_x, phys_lx, phys_ly, phys_rx, phys_ry,
+                        l2_norm, r2_norm, b0, b1, b2
+                    )
+                    self._pad_failure_logged = False
+                except Exception as e:
+                    self._drop_virtual_gamepad(e)
+
+        # Process keyboard bindings
+        dpad = b0 & 0x0F
+        new_states = {
+            "dpad_up": dpad in (0, 1, 7),
+            "dpad_right": dpad in (1, 2, 3),
+            "dpad_down": dpad in (3, 4, 5),
+            "dpad_left": dpad in (5, 6, 7),
+            "square": bool(b0 & 0x10),
+            "cross": bool(b0 & 0x20),
+            "circle": bool(b0 & 0x40),
+            "triangle": bool(b0 & 0x80),
+            "l1": bool(b1 & 0x01),
+            "r1": bool(b1 & 0x02),
+            "l2": bool(b1 & 0x04),
+            "r2": bool(b1 & 0x08),
+            "share": bool(b1 & 0x10),
+            "options": bool(b1 & 0x20),
+            "l3": bool(b1 & 0x40),
+            "r3": bool(b1 & 0x80),
+            "ps": bool(b2 & 0x01),
+            "touchpad": bool(b2 & 0x02),
+            "mute": bool(b2 & 0x04)
+        }
+
+        for btn, is_pressed in new_states.items():
+            if is_pressed and not self.button_states.get(btn, False):
+                self.keyboard_emulator.press_button(btn)
+            elif not is_pressed and self.button_states.get(btn, False):
+                self.keyboard_emulator.release_button(btn)
+        self.button_states = new_states
 
     def _worker_loop(self):
         """High-frequency (up to 250 Hz) HID read/write and virtual gamepad synchronization loop."""
@@ -775,114 +912,21 @@ class DualSenseController:
         while self.running:
             try:
                 now = time.time()
-                if not self.dev:
-                    if not self.connect():
-                        time.sleep(0.5)
-                        continue
-                    else:
-                        self._ensure_virtual_gamepad()
+                if not self.dev and not self.connect():
+                    time.sleep(0.5)
+                    continue
 
                 has_input = False
-                try:
-                    data = self.dev.read(128)
-                except Exception:
+                with self._write_lock:
                     data = None
-
-                if data and len(data) >= 30:
-                    has_input = True
-                    report_id = data[0]
-
-                    # If on Bluetooth and received basic 0x01 report, poke it to switch to 0x31
-                    if self.conn_type == CONN_BT and report_id != 0x31:
-                        if now - getattr(self, '_last_bt_poke', 0.0) > 1.0:
-                            self._last_bt_poke = now
-                            try:
-                                self.dev.get_feature_report(0x05, 64)
-                            except Exception:
-                                pass
-
-                    if report_id == 0x01:
-                        offset = 1
-                        motion_offset = 16
-                    else:
-                        offset = 2
-                        motion_offset = 17
-
-                    if len(data) >= motion_offset + 12:
-                        raw_bytes = bytes(data)
-                        gx, gy, gz, ax, ay, az = struct.unpack_from('<hhhhhh', raw_bytes, motion_offset)
-
-                        phys_lx = (data[offset] - 128) / 128.0
-                        phys_ly = -((data[offset + 1] - 128) / 128.0)
-                        phys_rx = (data[offset + 2] - 128) / 128.0
-                        phys_ry = -((data[offset + 3] - 128) / 128.0)
-                        raw_l2 = data[offset + 4] / 255.0
-                        raw_r2 = data[offset + 5] / 255.0
-
-                        # Non-linear gamma curve modeling progressive pedal resistance
-                        l2_norm = raw_l2 ** self.brake_gamma
-                        r2_norm = raw_r2 ** self.throttle_gamma
-                        self.last_l2 = l2_norm
-                        self.last_r2 = r2_norm
-                        
-                        # Save raw states for Diagnostics
-                        self.state_l2 = raw_l2
-                        self.state_r2 = raw_r2
-                        self.state_ax = ax
-                        self.state_ay = ay
-                        self.state_az = az
-                        self.state_gx = gx
-                        self.state_gy = gy
-                        self.state_gz = gz
-
-                        b0 = data[offset + 7]
-                        b1 = data[offset + 8]
-                        b2 = data[offset + 9]
-                        touchpad_click = bool(b2 & 0x02)
-
-                        steer_x = self.gyro.process_imu(
-                            ax_raw=ax, ay_raw=ay, az_raw=az,
-                            gx_raw=gx, gy_raw=gy, gz_raw=gz,
-                            speed_kmh=self.speed_kmh,
-                            touchpad_clicked=touchpad_click
-                        )
-
-                        if self.virtual_gamepad:
-                            self._sync_gamepad(
-                                steer_x, phys_lx, phys_ly, phys_rx, phys_ry,
-                                l2_norm, r2_norm, b0, b1, b2
-                            )
-                        
-                        # Process keyboard bindings
-                        dpad = b0 & 0x0F
-                        new_states = {
-                            "dpad_up": dpad in (0, 1, 7),
-                            "dpad_right": dpad in (1, 2, 3),
-                            "dpad_down": dpad in (3, 4, 5),
-                            "dpad_left": dpad in (5, 6, 7),
-                            "square": bool(b0 & 0x10),
-                            "cross": bool(b0 & 0x20),
-                            "circle": bool(b0 & 0x40),
-                            "triangle": bool(b0 & 0x80),
-                            "l1": bool(b1 & 0x01),
-                            "r1": bool(b1 & 0x02),
-                            "l2": bool(b1 & 0x04),
-                            "r2": bool(b1 & 0x08),
-                            "share": bool(b1 & 0x10),
-                            "options": bool(b1 & 0x20),
-                            "l3": bool(b1 & 0x40),
-                            "r3": bool(b1 & 0x80),
-                            "ps": bool(b2 & 0x01),
-                            "touchpad": bool(b2 & 0x02),
-                            "mute": bool(b2 & 0x04)
-                        }
-                        
-                        for btn, is_pressed in new_states.items():
-                            if is_pressed and not self.button_states.get(btn, False):
-                                self.keyboard_emulator.press_button(btn)
-                            elif not is_pressed and self.button_states.get(btn, False):
-                                self.keyboard_emulator.release_button(btn)
-                        self.button_states = new_states
+                    if self.dev:
+                        try:
+                            data = self.dev.read(128)
+                        except Exception:
+                            pass
+                    if data:
+                        has_input = True
+                        self._handle_input_report(data)
 
                 # Telemetry watchdog: clear active effects if no updates received within timeout
                 if self.telemetry_active and (now - self.last_telemetry_time > self.watchdog_timeout):
