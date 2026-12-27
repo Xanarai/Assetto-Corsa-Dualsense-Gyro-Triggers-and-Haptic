@@ -1,43 +1,125 @@
 """
 DualSense Windows Audio Auto-Configurator.
 
-Provides read-only diagnostics (check_dualsense_audio_status) and
-write operations (configure via pycaw + registry) with optional
-UAC elevation for 4-channel format changes.
+Provides read-only diagnostics (check_dualsense_audio_status) and the explicit
+setup wizard: endpoint enable, 4-channel format and volume. The wizard uses COM
+where possible; an elevated worker with a registry fallback covers the rest.
 
 Requirements: pip install pycaw comtypes
-Admin rights required for format change (4-channel).
 """
 
 import os
+import re
 import sys
-import json
+import time
 import struct
 import logging
 import ctypes
 import subprocess
-from typing import Tuple
+import winreg
+from ctypes import wintypes
+from typing import Callable, List, NamedTuple, Optional, Tuple
+
+from . import portaudio_guard
 
 logger = logging.getLogger("DualSenseACBridge.AudioSetup")
 
-# WAVEFORMATEXTENSIBLE for 4ch, 48000 Hz, 24-bit valid / 32-bit container
-# Quadraphonic layout: FL | FR | BL | BR  (channel mask 0x33)
 _WAVE_FORMAT_EXTENSIBLE = 0xFFFE
 _KSDATAFORMAT_SUBTYPE_PCM = (
     b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 )
 _CHANNEL_MASK_QUAD = 0x00000033  # FL | FR | BL | BR
 
-_DS_KEYWORDS = ("wireless controller", "dualsense", "playstation")
+# DualSense, DualSense Edge
+_DS_USB_IDS = (("054C", "0CE6"), ("054C", "0DF2"))
+_USB_ID_RE = re.compile(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", re.IGNORECASE)
+# Older Windows builds name the endpoint just "Wireless Controller" (optionally "2- ..."),
+# which must not match e.g. "Xbox Wireless Controller".
+_DS_NAME_RE = re.compile(
+    r"dualsense|(?:^|\()\s*(?:\d+\s*-\s*)?wireless controller\s*\)?\s*$", re.IGNORECASE
+)
 
-# Registry property keys (PROPERTYKEY as string: {fmtid},pid)
-_PKEY_AudioEngine_DeviceFormat = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0"
-_PKEY_AudioEngine_OEMFormat = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},3"
-_PKEY_Device_FriendlyName = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+# MMDevices property values ("{fmtid},pid")
+_PKEY_AudioEngine_DeviceFormat = "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0"
+_PKEY_AudioEndpoint_FormFactor = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0"
+_PKEY_AudioEndpoint_PhysicalSpeakers = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},3"
+_PKEY_Device_DeviceDesc = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
 _PKEY_DeviceInterface_FriendlyName = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
 _MMDEVICES_RENDER_KEY = (
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
 )
+_RENDER_ENDPOINT_ID_PREFIX = "{0.0.0.00000000}."
+
+# Values a healthy DualSense endpoint has; earlier versions overwrote them with a format blob.
+_HEALTHY_ENDPOINT_DWORDS = {
+    _PKEY_AudioEndpoint_FormFactor: 1,
+    _PKEY_AudioEndpoint_PhysicalSpeakers: 51,
+}
+
+_KEY_READ = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+# Administrators hold only SetValue on these keys: asking for KEY_WRITE is denied.
+_KEY_EDIT = winreg.KEY_READ | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+
+# Endpoint state, low four bits
+_STATE_MASK = 0xF
+_STATE_ACTIVE = 1
+_STATE_DISABLED = 2
+
+# Worker exit code: marker bit plus result bits, so that a crash or usage error is never a success.
+EXIT_MARKER = 0x40
+EXIT_FORMAT_OK = 0x01
+EXIT_DEVICE_ENABLED = 0x02
+EXIT_VOLUME_OK = 0x04
+ELEVATED_WORKER_FLAG = "--elevated-audio-worker"
+_ELEVATED_TIMEOUT_MS = 30000
+
+_ole32 = ctypes.WinDLL("ole32")
+_ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+_ole32.CoInitializeEx.restype = ctypes.c_long
+_ole32.CoUninitialize.argtypes = []
+_ole32.CoUninitialize.restype = None
+_ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+_ole32.CoTaskMemFree.restype = None
+_ole32.CLSIDFromString.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+_ole32.CLSIDFromString.restype = ctypes.c_long
+_ole32.CoCreateInstance.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+]
+_ole32.CoCreateInstance.restype = ctypes.c_long
+
+
+class _SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("fMask", wintypes.ULONG),
+        ("hwnd", wintypes.HWND),
+        ("lpVerb", wintypes.LPCWSTR),
+        ("lpFile", wintypes.LPCWSTR),
+        ("lpParameters", wintypes.LPCWSTR),
+        ("lpDirectory", wintypes.LPCWSTR),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", wintypes.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", wintypes.LPCWSTR),
+        ("hkeyClass", wintypes.HKEY),
+        ("dwHotKey", wintypes.DWORD),
+        ("hIconOrMonitor", wintypes.HANDLE),
+        ("hProcess", wintypes.HANDLE),
+    ]
+
+
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+_shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+_shell32.ShellExecuteExW.restype = wintypes.BOOL
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+_kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+_sleep = time.sleep
 
 
 def open_mmsys_cpl() -> bool:
@@ -69,84 +151,204 @@ def open_sound_settings() -> bool:
         return open_mmsys_cpl()
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# COM HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+_COINIT_APARTMENTTHREADED = 0x2
+_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+
+
+def _run_in_com(func: Callable, default):
+    """
+    Runs func() with COM initialised on the current thread; returns default if it raises.
+    func must return plain data only: its interface pointers have to be gone before CoUninitialize.
+    """
+    hr = _ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    try:
+        if hr == _RPC_E_CHANGED_MODE and "comtypes" not in sys.modules:
+            # comtypes initialises COM on import and would fail on a multithreaded-apartment thread.
+            sys.coinit_flags = 0
+            try:
+                import comtypes  # noqa: F401
+            finally:
+                del sys.coinit_flags
+        return func()
+    except Exception as e:
+        logger.warning(f"{getattr(func, '__name__', 'COM call')} failed: {e}")
+        return default
+    finally:
+        # S_OK and S_FALSE both add a reference; failures (including RPC_E_CHANGED_MODE) do not.
+        if hr >= 0:
+            _ole32.CoUninitialize()
+
+
+def _create_policy_config() -> ctypes.c_void_p:
+    """Creates the IPolicyConfig COM object. Raises OSError on failure."""
+    clsid = ctypes.create_string_buffer(16)
+    iid = ctypes.create_string_buffer(16)
+    _ole32.CLSIDFromString("{870af99c-171d-4f9e-af0d-e63df40c2bc9}", clsid)
+    _ole32.CLSIDFromString("{f8679f50-850a-41cf-9c72-430f290290c8}", iid)
+    ptr = ctypes.c_void_p()
+    hr = _ole32.CoCreateInstance(clsid, None, 1, iid, ctypes.byref(ptr))
+    if hr != 0 or not ptr.value:
+        raise OSError(f"IPolicyConfig CoCreateInstance failed: hr={hr & 0xFFFFFFFF:#010x}")
+    return ptr
+
+
+class _PolicyConfig:
+    """Minimal wrapper over the undocumented IPolicyConfig vtable. Use inside _run_in_com."""
+
+    def __enter__(self):
+        self._ptr = _create_policy_config()
+        return self
+
+    def __exit__(self, *exc):
+        self._call(2, [])  # IUnknown::Release
+
+    def _call(self, index: int, argtypes: list, *args) -> int:
+        vtable = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)
+        return proto(vtable[index])(self._ptr, *args)
+
+    def get_channels(self, endpoint_id: str) -> int:
+        """Channel count of the endpoint's device format, 0 if it cannot be read."""
+        fmt = ctypes.c_void_p()
+        hr = self._call(
+            4,
+            [ctypes.c_wchar_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+            endpoint_id, 0, ctypes.byref(fmt),
+        )
+        if not fmt.value:
+            return 0
+        try:
+            return struct.unpack_from("<H", ctypes.string_at(fmt, 18), 2)[0] if hr == 0 else 0
+        finally:
+            _ole32.CoTaskMemFree(fmt)
+
+    def set_format(self, endpoint_id: str, wave_format: bytes) -> int:
+        endpoint_fmt = ctypes.create_string_buffer(wave_format, len(wave_format))
+        mix_fmt = ctypes.create_string_buffer(wave_format, len(wave_format))
+        return self._call(
+            6, [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p], endpoint_id, endpoint_fmt, mix_fmt
+        )
+
+    def set_visible(self, endpoint_id: str) -> int:
+        return self._call(14, [ctypes.c_wchar_p, ctypes.c_int], endpoint_id, 1)
+
+
+def _is_dualsense(names, strings) -> bool:
+    """USB IDs decide when present among the endpoint's strings; otherwise the names do."""
+    ids = {
+        (m.group(1).upper(), m.group(2).upper())
+        for s in strings if isinstance(s, str)
+        for m in _USB_ID_RE.finditer(s)
+    }
+    if ids:
+        return any(i in _DS_USB_IDS for i in ids)
+    return any(isinstance(n, str) and _DS_NAME_RE.search(n) for n in names)
+
+
+def _com_dualsense_endpoints(states: int) -> list:
+    """pycaw devices of DualSense render endpoints in the given states. Use inside _run_in_com."""
+    from pycaw.pycaw import AudioUtilities
+    from pycaw.constants import EDataFlow
+
+    devices = AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender.value, device_state=states)
+    return [
+        d for d in devices
+        if d is not None
+        and _com_state(d) & states
+        and _is_dualsense([d.FriendlyName], (getattr(d, "properties", None) or {}).values())
+    ]
+
+
+def _com_state(dev) -> int:
+    return int(getattr(dev.state, "value", dev.state)) & _STATE_MASK
+
+
+def _endpoint_volume(dev):
+    from pycaw.pycaw import IAudioEndpointVolume
+    from comtypes import CLSCTX_ALL
+
+    iface = dev._dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+    return iface.QueryInterface(IAudioEndpointVolume)
+
+
 def enable_dualsense_endpoint_com() -> bool:
     """
-    Directly enables the DualSense audio endpoint using Windows IPolicyConfig COM interface.
-    This mimics the exact action of right-clicking the device in mmsys.cpl and selecting 'Enable'.
+    Enables the DualSense audio endpoint through IPolicyConfig, like 'Enable' in mmsys.cpl.
     Does NOT require administrator elevation or audio service restart.
+    Returns True if a DualSense endpoint is active or was enabled.
     """
-    try:
-        from pycaw.pycaw import AudioUtilities
-        from pycaw.constants import EDataFlow, DEVICE_STATE
-        from comtypes import GUID
-        from ctypes import POINTER, c_void_p, c_wchar_p, c_int, HRESULT, WINFUNCTYPE
 
-        devices = AudioUtilities.GetAllDevices(
-            data_flow=EDataFlow.eRender.value,
-            device_state=DEVICE_STATE.MASK_ALL.value,
-        )
+    def enable_endpoints() -> bool:
+        enabled_any = False
+        for dev in _com_dualsense_endpoints(_STATE_ACTIVE | _STATE_DISABLED):
+            if _com_state(dev) == _STATE_ACTIVE:
+                enabled_any = True
+                continue
+            with _PolicyConfig() as policy:
+                hr = policy.set_visible(dev.id)
+            if hr == 0:
+                logger.info(f"Enabled DualSense audio endpoint '{dev.FriendlyName}' ({dev.id})")
+                enabled_any = True
+            else:
+                logger.warning(f"SetEndpointVisibility for '{dev.FriendlyName}' returned {hr & 0xFFFFFFFF:#010x}")
+        return enabled_any
+
+    return _run_in_com(enable_endpoints, False)
+
+
+def set_dualsense_format_com() -> bool:
+    """
+    Switches every present DualSense endpoint to 4 channels through IPolicyConfig (no admin needed).
+    Returns True only if the format reads back as 4 channels.
+    """
+
+    def set_format() -> bool:
+        devices = _com_dualsense_endpoints(_STATE_ACTIVE | _STATE_DISABLED)
         if not devices:
             return False
+        all_ok = True
+        with _PolicyConfig() as policy:
+            for dev in devices:
+                if policy.get_channels(dev.id) == 4:
+                    continue
+                hr = policy.set_format(dev.id, _build_waveformatextensible())
+                channels = policy.get_channels(dev.id)
+                logger.info(
+                    f"SetDeviceFormat for '{dev.FriendlyName}' returned {hr & 0xFFFFFFFF:#010x}, "
+                    f"device now has {channels} channels"
+                )
+                all_ok = all_ok and channels == 4
+        return all_ok
 
-        clsid = GUID("{870af99c-171d-4f9e-af0d-e63df40c2bc9}")
-        iid = GUID("{f8679f50-850a-41cf-9c72-430f290290c8}")
-        p = c_void_p()
-        hr = ctypes.windll.ole32.CoCreateInstance(
-            ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(p)
-        )
-        if hr != 0:
-            logger.debug(f"IPolicyConfig CoCreateInstance failed: hr={hr}")
-            return False
-
-        vtable = ctypes.cast(p, POINTER(POINTER(c_void_p))).contents
-        # vtable[14]: HRESULT SetEndpointVisibility(LPCWSTR wszDeviceId, BOOL bVisible);
-        SetEndpointVisibility = WINFUNCTYPE(HRESULT, c_void_p, c_wchar_p, c_int)(vtable[14])
-
-        enabled_any = False
-        for dev in devices:
-            name = (dev.FriendlyName or "").lower()
-            if any(kw in name for kw in _DS_KEYWORDS):
-                # Ignore unplugged/not-present devices (state == 4 or 8)
-                st_val = getattr(dev.state, "value", dev.state)
-                if st_val not in (4, 8):
-                    res = SetEndpointVisibility(p, dev.id, 1)
-                    if res == 0:
-                        logger.info(
-                            f"Enabled DualSense audio endpoint '{dev.FriendlyName}' ({dev.id}) via IPolicyConfig COM"
-                        )
-                        enabled_any = True
-                    else:
-                        logger.warning(
-                            f"SetEndpointVisibility for '{dev.FriendlyName}' returned hr={hex(res)}"
-                        )
-
-        return enabled_any
-    except Exception as e:
-        logger.warning(f"enable_dualsense_endpoint_com error: {e}")
-        return False
+    return _run_in_com(set_format, False)
 
 
-def _build_waveformatextensible(
-    channels: int = 4,
-    sample_rate: int = 48000,
-    bits: int = 24,
-    container_bits: int = 32,
-) -> bytes:
-    """Builds a WAVEFORMATEXTENSIBLE binary blob for registry injection."""
-    block_align = channels * (container_bits // 8)
-    avg_bytes = sample_rate * block_align
-    header = struct.pack(
-        "<HHIIHHh",
+def _build_waveformatextensible() -> bytes:
+    """WAVEFORMATEXTENSIBLE for the DualSense: 48 kHz, 4 channels, 16-bit PCM."""
+    channels, sample_rate, bits = 4, 48000, 16
+    block_align = channels * bits // 8
+    return struct.pack(
+        "<HHIIHHHHI",
         _WAVE_FORMAT_EXTENSIBLE,
         channels,
         sample_rate,
-        avg_bytes,
+        sample_rate * block_align,
         block_align,
-        container_bits,
-        22,
-    )
-    extension = struct.pack("<HI", bits, _CHANNEL_MASK_QUAD)
-    return header + extension + _KSDATAFORMAT_SUBTYPE_PCM
+        bits,
+        22,  # size of the extension that follows WAVEFORMATEX
+        bits,
+        _CHANNEL_MASK_QUAD,
+    ) + _KSDATAFORMAT_SUBTYPE_PCM
+
+
+def _build_device_format_blob() -> bytes:
+    """PKEY_AudioEngine_DeviceFormat registry data: serialized VT_BLOB header, then the format."""
+    wave_format = _build_waveformatextensible()
+    return struct.pack("<HHI", 0x41, 0, 1) + wave_format
 
 
 def _is_admin() -> bool:
@@ -162,6 +364,121 @@ def _is_admin() -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class _RegistryEndpoint(NamedTuple):
+    guid: str
+    name: str
+    state: int  # raw DeviceState value
+
+    @property
+    def device_path(self) -> str:
+        return f"{_MMDEVICES_RENDER_KEY}\\{self.guid}"
+
+    @property
+    def properties_path(self) -> str:
+        return f"{self.device_path}\\Properties"
+
+
+def _registry_dualsense_endpoints() -> List[_RegistryEndpoint]:
+    """DualSense render endpoints in the registry that are active or disabled (i.e. plugged in)."""
+    found = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _MMDEVICES_RENDER_KEY, 0, _KEY_READ) as render:
+        guids = [winreg.EnumKey(render, i) for i in range(winreg.QueryInfoKey(render)[0])]
+    for guid in guids:
+        endpoint = _RegistryEndpoint(guid, "", 0)
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, endpoint.device_path, 0, _KEY_READ) as key:
+                state = winreg.QueryValueEx(key, "DeviceState")[0]
+            if state & _STATE_MASK not in (_STATE_ACTIVE, _STATE_DISABLED):
+                continue
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, endpoint.properties_path, 0, _KEY_READ) as key:
+                props = {}
+                for i in range(winreg.QueryInfoKey(key)[1]):
+                    value_name, data, _ = winreg.EnumValue(key, i)
+                    props[value_name.lower()] = data
+        except OSError as e:
+            logger.debug(f"Skipping endpoint {guid}: {e}")
+            continue
+        interface = props.get(_PKEY_DeviceInterface_FriendlyName)
+        description = props.get(_PKEY_Device_DeviceDesc)
+        if _is_dualsense([interface, description], props.values()):
+            found.append(_RegistryEndpoint(guid, str(interface or description or guid), state))
+    return found
+
+
+def _damaged_values(endpoint: _RegistryEndpoint) -> List[str]:
+    """Endpoint properties that earlier versions overwrote with a binary format blob."""
+    damaged = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, endpoint.properties_path, 0, _KEY_READ) as key:
+        for value_name in _HEALTHY_ENDPOINT_DWORDS:
+            try:
+                if winreg.QueryValueEx(key, value_name)[1] == winreg.REG_BINARY:
+                    damaged.append(value_name)
+            except OSError:
+                pass
+    return damaged
+
+
+def dualsense_endpoint_damaged() -> bool:
+    """Read-only: True if a plugged-in DualSense endpoint needs the registry repair (admin)."""
+    try:
+        return any(_damaged_values(ep) for ep in _registry_dualsense_endpoints())
+    except OSError as e:
+        logger.debug(f"Endpoint damage check failed: {e}")
+        return False
+
+
+def _query_com_status() -> dict:
+    """Plain-data snapshot of the DualSense endpoint. Use inside _run_in_com."""
+    status = {"found": False, "disabled": False, "name": "", "volume": None, "channels": 0}
+    devices = _com_dualsense_endpoints(_STATE_ACTIVE | _STATE_DISABLED)
+    if not devices:
+        return status
+    dev = next((d for d in devices if _com_state(d) == _STATE_ACTIVE), devices[0])
+    status.update(found=True, disabled=_com_state(dev) != _STATE_ACTIVE, name=dev.FriendlyName or "")
+    if status["disabled"]:
+        return status
+    try:
+        status["volume"] = float(_endpoint_volume(dev).GetMasterVolumeLevelScalar())
+    except Exception as e:
+        logger.debug(f"Volume check for {status['name']} failed: {e}")
+    try:
+        with _PolicyConfig() as policy:
+            status["channels"] = policy.get_channels(dev.id)
+    except Exception as e:
+        logger.debug(f"Format check for {status['name']} failed: {e}")
+    return status
+
+
+def _query_portaudio(endpoint_name: str) -> Tuple[str, int]:
+    """
+    (name, output channels) of the DualSense as PortAudio sees it, ("", 0) if absent.
+    An empty endpoint_name means COM could not identify the device: match by name pattern.
+    """
+    import sounddevice as sd
+
+    with portaudio_guard.LOCK:
+        # Refused while a stream is open; the cached list is all that can be read then.
+        fresh = portaudio_guard.reinitialize(sd)
+        devices = list(sd.query_devices())
+        hostapis = list(sd.query_hostapis())
+    if not fresh and endpoint_name:
+        return "", 0
+
+    best = None
+    for dev in devices:
+        name = dev.get("name", "")
+        channels = dev.get("max_output_channels", 0)
+        matches = name == endpoint_name if endpoint_name else _DS_NAME_RE.search(name)
+        if channels <= 0 or not matches:
+            continue
+        api = dev.get("hostapi", -1)
+        is_wasapi = 0 <= api < len(hostapis) and "WASAPI" in hostapis[api].get("name", "").upper()
+        score = (10 if is_wasapi else 1) + (10 if channels >= 4 else 0)
+        if best is None or score > best[0]:
+            best = (score, name, channels)
+    return (best[1], best[2]) if best else ("", 0)
+
+
 def check_dualsense_audio_status() -> dict:
     """
     Non-destructive check of DualSense audio device status.
@@ -173,8 +490,8 @@ def check_dualsense_audio_status() -> dict:
         device_name      (str):  Friendly name of the device.
         channels         (int):  Current max output channels (0 if disabled/not found).
         is_4ch           (bool): True if device already exposes >= 4 channels and is active.
-        volume_ok        (bool): True if master volume is >= 0.99 (effectively 100%).
-        volume_level     (float): Current master volume scalar [0.0, 1.0].
+        volume_ok        (bool): True if master volume is >= 0.99, or could not be read.
+        volume_level     (float): Current master volume scalar [0.0, 1.0] (1.0 if unreadable).
         needs_setup      (bool): True if any configuration step is still needed.
     """
     result = {
@@ -188,148 +505,45 @@ def check_dualsense_audio_status() -> dict:
         "needs_setup": True,
     }
 
-    # 1. Check active render devices via pycaw
-    try:
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-        from pycaw.constants import EDataFlow
-        from comtypes import CLSCTX_ALL
-
-        render_devices = AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender.value)
-        active_ds = None
-        disabled_ds = None
-
-        for dev in render_devices:
-            name = (dev.FriendlyName or "").lower()
-            if any(kw in name for kw in _DS_KEYWORDS):
-                st = dev._dev.GetState() if hasattr(dev._dev, "GetState") else 1
-                # 1 = ACTIVE, 2 = DISABLED, 4 = NOTPRESENT, 8 = UNPLUGGED
-                if st == 1 and active_ds is None:
-                    active_ds = dev
-                elif st == 2 and disabled_ds is None:
-                    disabled_ds = dev
-
-        if active_ds:
-            result["device_found"] = True
-            result["device_disabled"] = False
-            result["device_name"] = active_ds.FriendlyName
-            try:
-                iface = active_ds._dev.Activate(
-                    IAudioEndpointVolume._iid_, CLSCTX_ALL, None
-                )
-                vol = iface.QueryInterface(IAudioEndpointVolume)
-                level = vol.GetMasterVolumeLevelScalar()
-                result["volume_level"] = round(level, 3)
-                result["volume_ok"] = level >= 0.99
-            except Exception as vol_e:
-                logger.debug(f"Volume check for {active_ds.FriendlyName} failed: {vol_e}")
-                result["volume_ok"] = True
-                result["volume_level"] = 1.0
-
-        elif disabled_ds:
-            result["device_found"] = True
-            result["device_disabled"] = True
-            result["device_name"] = disabled_ds.FriendlyName
-            result["volume_ok"] = False
-            result["volume_level"] = 0.0
-            result["is_4ch"] = False
-
-    except Exception as e:
-        logger.debug(f"pycaw render check failed: {e}")
-
-    # 2. Check channels via sounddevice (only works if device is enabled in Windows)
-    if not result["device_disabled"]:
-        try:
-            import sounddevice as sd
-            # Ensure PortAudio re-enumerates live devices so recent Windows settings apply immediately
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                pass
-
-            devices = sd.query_devices()
-            hostapis = sd.query_hostapis()
-            wasapi_indices = [
-                i
-                for i, h in enumerate(hostapis)
-                if "WASAPI" in h.get("name", "").upper()
-            ]
-
-            best = None
-            for idx, dev in enumerate(devices):
-                name = dev.get("name", "").upper()
-                out_ch = dev.get("max_output_channels", 0)
-                host_api = dev.get("hostapi", -1)
-                if out_ch > 0 and any(kw in name for kw in ("WIRELESS CONTROLLER", "DUALSENSE", "PLAYSTATION")):
-                    is_wasapi = host_api in wasapi_indices
-                    score = (10 if is_wasapi else 1) + (10 if out_ch >= 4 else 0)
-                    if best is None or score > best[0]:
-                        best = (score, idx, dev.get("name", ""), out_ch)
-
-            if best:
-                result["device_found"] = True
-                if not result["device_name"]:
-                    result["device_name"] = best[2]
-                result["channels"] = best[3]
-                result["is_4ch"] = best[3] >= 4
-        except Exception as e:
-            logger.debug(f"sounddevice check failed: {e}")
-
-    # 3. Direct registry scan fallback if device not found via COM
-    if not result["device_found"]:
-        try:
-            import winreg
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                _MMDEVICES_RENDER_KEY,
-                0,
-                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-            ) as rk:
-                subkeys_count = winreg.QueryInfoKey(rk)[0]
-                for si in range(subkeys_count):
-                    guid = winreg.EnumKey(rk, si)
-                    props_path = f"{_MMDEVICES_RENDER_KEY}\\{guid}\\Properties"
-                    try:
-                        with winreg.OpenKey(
-                            winreg.HKEY_LOCAL_MACHINE,
-                            props_path,
-                            0,
-                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-                        ) as pk:
-                            num_vals = winreg.QueryInfoKey(pk)[1]
-                            for vi in range(num_vals):
-                                _, vdata, _ = winreg.EnumValue(pk, vi)
-                                if isinstance(vdata, str) and any(kw in vdata.lower() for kw in _DS_KEYWORDS):
-                                    result["device_found"] = True
-                                    result["device_name"] = vdata
-                                    try:
-                                        with winreg.OpenKey(
-                                            winreg.HKEY_LOCAL_MACHINE,
-                                            f"{_MMDEVICES_RENDER_KEY}\\{guid}",
-                                            0,
-                                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-                                        ) as dk:
-                                            st, _ = winreg.QueryValueEx(dk, "DeviceState")
-                                            if st != 1:
-                                                result["device_disabled"] = True
-                                    except Exception:
-                                        pass
-                                    break
-                            if result["device_found"]:
-                                break
-                    except Exception:
-                        continue
-        except Exception as reg_e:
-            logger.debug(f"Registry fallback check failed: {reg_e}")
-
-    if result["device_disabled"]:
-        result["is_4ch"] = False
-        result["channels"] = 0
-        result["volume_ok"] = False
-        result["needs_setup"] = True
+    com = _run_in_com(_query_com_status, None)
+    if com is not None:
+        result["device_found"] = com["found"]
+        result["device_disabled"] = com["disabled"]
+        result["device_name"] = com["name"]
     else:
-        result["needs_setup"] = not (result["device_found"] and result["is_4ch"] and result["volume_ok"])
+        try:
+            endpoints = _registry_dualsense_endpoints()
+            if endpoints:
+                result["device_found"] = True
+                result["device_name"] = endpoints[0].name
+                result["device_disabled"] = all(
+                    ep.state & _STATE_MASK != _STATE_ACTIVE for ep in endpoints
+                )
+        except OSError as e:
+            logger.debug(f"Registry fallback check failed: {e}")
 
+    if result["device_disabled"] or (com is not None and not com["found"]):
+        return result
+
+    try:
+        name, channels = _query_portaudio(com["name"] if com else "")
+        if channels:
+            result["device_found"] = True
+            result["device_name"] = result["device_name"] or name
+            result["channels"] = channels
+    except Exception as e:
+        logger.debug(f"sounddevice check failed: {e}")
+
+    if not result["device_found"]:
+        return result
+    if not result["channels"] and com:
+        result["channels"] = com["channels"]
+    result["is_4ch"] = result["channels"] >= 4
+
+    level = com["volume"] if com else None
+    result["volume_ok"] = level is None or level >= 0.99
+    result["volume_level"] = 1.0 if level is None else round(level, 3)
+    result["needs_setup"] = not (result["is_4ch"] and result["volume_ok"])
     return result
 
 
@@ -340,330 +554,247 @@ def check_dualsense_audio_status() -> dict:
 
 def _set_volume_pycaw(target_volume: float) -> Tuple[bool, str]:
     """Sets DualSense master volume via pycaw for ACTIVE render device. No admin required."""
-    try:
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-        from pycaw.constants import EDataFlow
-        from comtypes import CLSCTX_ALL
-    except ImportError:
-        logger.warning("pycaw not installed — volume auto-config skipped.")
-        return False, ""
 
-    try:
-        render_devices = AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender.value)
-        for dev in render_devices:
-            name = (dev.FriendlyName or "").lower()
-            if any(kw in name for kw in _DS_KEYWORDS):
-                st = dev._dev.GetState() if hasattr(dev._dev, "GetState") else 1
-                if st != 1:  # Not ACTIVE (e.g. disabled or unplugged)
-                    continue
-                try:
-                    iface = dev._dev.Activate(
-                        IAudioEndpointVolume._iid_, CLSCTX_ALL, None
-                    )
-                    vol = iface.QueryInterface(IAudioEndpointVolume)
-                    vol.SetMasterVolumeLevelScalar(float(target_volume), None)
-                    logger.info(
-                        f"Volume set to {int(target_volume * 100)}% "
-                        f"for '{dev.FriendlyName}'"
-                    )
-                    return True, dev.FriendlyName
-                except Exception as act_e:
-                    logger.debug(f"Could not activate volume on {dev.FriendlyName}: {act_e}")
-                    continue
+    def set_volume() -> Tuple[bool, str]:
+        for dev in _com_dualsense_endpoints(_STATE_ACTIVE):
+            try:
+                _endpoint_volume(dev).SetMasterVolumeLevelScalar(float(target_volume), None)
+                logger.info(f"Volume set to {int(target_volume * 100)}% for '{dev.FriendlyName}'")
+                return True, dev.FriendlyName
+            except Exception as e:
+                logger.debug(f"Could not set volume on {dev.FriendlyName}: {e}")
         logger.warning("DualSense active audio render device not found for volume config.")
         return False, ""
-    except Exception as e:
-        logger.warning(f"Volume config failed: {e}")
-        return False, ""
+
+    return _run_in_com(set_volume, (False, ""))
 
 
-def _enable_and_format_device_registry(
-    channels: int = 4, sample_rate: int = 48000
-) -> Tuple[bool, bool]:
+def _repair_endpoint_properties() -> bool:
     """
-    Finds DualSense render device in MMDevices registry and COM:
-    1. First attempts COM activation via IPolicyConfig (works without service restart).
-    2. In MMDevices registry, sets DeviceState = 1 (Active) for all present DualSense endpoints.
-    3. Writes 4-channel format blob to _PKEY_AudioEngine_DeviceFormat and _PKEY_AudioEngine_OEMFormat.
-    4. Restarts Windows Audio Endpoint Builder and audiosrv so changes apply immediately.
-    Returns (device_enabled, format_ok).
-    Requires Administrator rights for registry and service restart.
+    Restores FormFactor/PhysicalSpeakers that earlier versions overwrote with a format blob.
+    Requires admin. Returns True if anything was changed.
     """
-    import winreg
-
-    wave_blob = _build_waveformatextensible(channels, sample_rate)
-    device_enabled = False
-    format_ok = False
-
-    # 1. First attempt COM endpoint activation
+    changed = False
     try:
-        if enable_dualsense_endpoint_com():
-            device_enabled = True
-    except Exception as e_com:
-        logger.debug(f"Initial COM enable attempt note: {e_com}")
-
-    try:
-        render_key = winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            _MMDEVICES_RENDER_KEY,
-            0,
-            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-        )
-    except OSError as e:
-        logger.warning(f"Cannot open MMDevices registry key: {e}")
-        return device_enabled, format_ok
-
-    candidate_guids = []
-    with render_key:
-        idx = 0
-        while True:
-            try:
-                guid_name = winreg.EnumKey(render_key, idx)
-                idx += 1
-            except OSError:
-                break
-
-            props_path = f"{_MMDEVICES_RENDER_KEY}\\{guid_name}\\Properties"
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    props_path,
-                    0,
-                    winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-                ) as props:
-                    num_vals = winreg.QueryInfoKey(props)[1]
-                    for vi in range(num_vals):
-                        _, vdata, _ = winreg.EnumValue(props, vi)
-                        if isinstance(vdata, str) and any(kw in vdata.lower() for kw in _DS_KEYWORDS):
-                            candidate_guids.append((guid_name, vdata))
-                            break
-            except Exception:
+        for ep in _registry_dualsense_endpoints():
+            damaged = _damaged_values(ep)
+            if not damaged:
                 continue
-
-    if not candidate_guids:
-        logger.warning("No DualSense render device found in MMDevices registry.")
-        return device_enabled, format_ok
-
-    logger.info(f"Found DualSense render devices in registry: {candidate_guids}")
-
-    # Process all candidate GUIDs (prioritizing non-NotPresent devices)
-    for guid_name, friendly_name in candidate_guids:
-        dev_path = f"{_MMDEVICES_RENDER_KEY}\\{guid_name}"
-        props_path = f"{dev_path}\\Properties"
-
-        # Check DeviceState
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                dev_path,
-                0,
-                winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY,
-            ) as dev_k:
-                try:
-                    cur_state, _ = winreg.QueryValueEx(dev_k, "DeviceState")
-                except OSError:
-                    cur_state = None
-
-                # Only change if not already active (1) and not unplugged/not present (4)
-                if cur_state != 1:
-                    winreg.SetValueEx(dev_k, "DeviceState", 0, winreg.REG_DWORD, 1)
-                    logger.info(
-                        f"DeviceState set to 1 (active) for '{friendly_name}' ({guid_name}), was {cur_state}"
-                    )
-                    device_enabled = True
-                else:
-                    device_enabled = True
-        except PermissionError:
-            logger.warning(f"Registry write denied for DeviceState on {guid_name} — Administrator required.")
-        except Exception as e:
-            logger.debug(f"DeviceState write failed for {guid_name}: {e}")
-
-        # Write 4-channel format to Properties
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                props_path,
-                0,
-                winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY,
-            ) as props_w:
-                winreg.SetValueEx(
-                    props_w,
-                    _PKEY_AudioEngine_DeviceFormat,
-                    0,
-                    winreg.REG_BINARY,
-                    wave_blob,
-                )
-                try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ep.properties_path, 0, _KEY_EDIT) as key:
+                for value_name in damaged:
                     winreg.SetValueEx(
-                        props_w,
-                        _PKEY_AudioEngine_OEMFormat,
-                        0,
-                        winreg.REG_BINARY,
-                        wave_blob,
+                        key, value_name, 0, winreg.REG_DWORD, _HEALTHY_ENDPOINT_DWORDS[value_name]
                     )
-                except Exception:
-                    pass
-
-                logger.info(f"4-channel format written for device: '{friendly_name}' ({guid_name})")
-                format_ok = True
-        except PermissionError:
-            logger.warning(f"Registry write denied for format on {guid_name} — Administrator required.")
-        except Exception as e:
-            logger.debug(f"Format write failed for {guid_name}: {e}")
-
-    # If any change was made, restart audio services to apply
-    if device_enabled or format_ok:
-        try:
-            subprocess.run(["net", "stop", "audiosrv", "/y"], capture_output=True, timeout=6)
-            subprocess.run(["net", "start", "AudioEndpointBuilder"], capture_output=True, timeout=6)
-            subprocess.run(["net", "start", "audiosrv"], capture_output=True, timeout=6)
-            logger.info("Restarted Windows Audio services to apply changes.")
-        except Exception as srv_e:
-            logger.debug(f"Audio services restart note: {srv_e}")
-
-    return device_enabled, format_ok
+                    changed = True
+            logger.info(f"Repaired endpoint properties of '{ep.name}' ({ep.guid})")
+    except OSError as e:
+        logger.warning(f"Endpoint property repair failed: {e}")
+    return changed
 
 
-def _set_format_registry(
-    channels: int = 4, sample_rate: int = 48000
-) -> bool:
-    """Backwards compatible wrapper for 4-channel format registry write."""
-    _, format_ok = _enable_and_format_device_registry(channels, sample_rate)
-    return format_ok
+class _RegistryTransaction:
+    """Registry writes that remember the previous values so they can be undone."""
+
+    def __init__(self):
+        self._backup = []
+
+    @property
+    def changed(self) -> bool:
+        return bool(self._backup)
+
+    def set(self, path: str, value_name: str, value_type: int, data) -> None:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, _KEY_EDIT) as key:
+            try:
+                previous = winreg.QueryValueEx(key, value_name)
+            except FileNotFoundError:
+                previous = None
+            if previous == (data, value_type):
+                return
+            self._backup.append((path, value_name, previous))
+            winreg.SetValueEx(key, value_name, 0, value_type, data)
+
+    def rollback(self) -> None:
+        while self._backup:
+            path, value_name, previous = self._backup.pop()
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, _KEY_EDIT) as key:
+                    if previous is None:
+                        winreg.DeleteValue(key, value_name)
+                    else:
+                        winreg.SetValueEx(key, value_name, 0, previous[1], previous[0])
+            except OSError as e:
+                logger.error(f"Could not restore {path}\\{value_name}: {e}")
 
 
-def configure_dualsense_audio(
-    target_volume: float = 1.0,
-    channels: int = 4,
-    sample_rate: int = 48000,
-) -> dict:
-    """
-    Applies volume + format + enable settings. Format/enable requires admin.
-
-    Returns dict: volume_ok, format_ok, device_enabled, device_name, admin.
-    """
-    admin = _is_admin()
-    volume_ok, device_name = _set_volume_pycaw(target_volume)
-
-    format_ok = False
-    device_enabled = False
-    if admin:
-        device_enabled, format_ok = _enable_and_format_device_registry(channels, sample_rate)
-    else:
-        # Standard user: attempt COM enable first
-        try:
-            device_enabled = enable_dualsense_endpoint_com()
-        except Exception:
-            pass
-        logger.info(
-            f"Not running as Administrator — COM device_enabled={device_enabled}. 4-channel format not applied."
+def _net(*args) -> bool:
+    """Runs net.exe; True if it succeeded or the service was already started."""
+    # Absolute path: this runs elevated and must not pick up a net.exe from elsewhere.
+    net_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "net.exe")
+    try:
+        proc = subprocess.run(
+            [net_exe, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        return proc.returncode == 0 or b"2182" in (proc.stdout or b"") + (proc.stderr or b"")
+    except Exception as e:
+        logger.warning(f"net {' '.join(args)} failed: {e}")
+        return False
 
-    return {
-        "volume_ok": volume_ok,
-        "format_ok": format_ok,
-        "device_enabled": device_enabled,
-        "device_name": device_name,
-        "admin": admin,
-    }
+
+def _restart_audio_services() -> None:
+    """Restarts Windows Audio. Both services are started again even if stopping failed."""
+    try:
+        _net("stop", "AudioEndpointBuilder", "/y")  # also stops the dependent audiosrv
+    finally:
+        for service in ("AudioEndpointBuilder", "audiosrv"):
+            for _ in range(3):
+                if _net("start", service):
+                    break
+                _sleep(1.0)
+            else:
+                logger.error(f"Could not start the {service} service")
+
+
+def _wait_for_channels(endpoints: List[_RegistryEndpoint]) -> bool:
+    """Waits for the audio service to report 4 channels on all the endpoints."""
+
+    def read_channels() -> List[int]:
+        with _PolicyConfig() as policy:
+            return [policy.get_channels(_RENDER_ENDPOINT_ID_PREFIX + ep.guid) for ep in endpoints]
+
+    for attempt in range(6):
+        if attempt:
+            _sleep(0.5)
+        channels = _run_in_com(read_channels, [])
+        if channels and all(c == 4 for c in channels):
+            return True
+    return False
+
+
+def _enable_and_format_device_registry(force_restart: bool = False) -> Tuple[bool, bool]:
+    """
+    Registry fallback for when IPolicyConfig is not usable: activates plugged-in DualSense
+    endpoints and writes their 4-channel device format, then restarts the audio services.
+    Everything is rolled back if a write or the read-back fails.
+    force_restart: the caller already changed the registry (repair), so the services must re-read it.
+    Returns (device_enabled, format_ok). Requires Administrator rights.
+    """
+    try:
+        endpoints = _registry_dualsense_endpoints()
+    except OSError as e:
+        logger.warning(f"Cannot read MMDevices registry key: {e}")
+        return False, False
+    if not endpoints:
+        logger.warning("No plugged-in DualSense render device found in MMDevices registry.")
+        return False, False
+
+    transaction = _RegistryTransaction()
+    try:
+        for ep in endpoints:
+            active_state = (ep.state & ~_STATE_MASK) | _STATE_ACTIVE
+            transaction.set(ep.device_path, "DeviceState", winreg.REG_DWORD, active_state)
+            transaction.set(
+                ep.properties_path,
+                _PKEY_AudioEngine_DeviceFormat,
+                winreg.REG_BINARY,
+                _build_device_format_blob(),
+            )
+    except OSError as e:
+        logger.warning(f"Registry write failed, restoring previous values: {e}")
+        transaction.rollback()
+        return any(ep.state & _STATE_MASK == _STATE_ACTIVE for ep in endpoints), False
+
+    changed = transaction.changed
+    if changed or force_restart:
+        _restart_audio_services()
+    if _wait_for_channels(endpoints):
+        return True, True
+
+    logger.warning("4-channel format did not take effect")
+    if changed:
+        transaction.rollback()
+        _restart_audio_services()
+    return any(ep.state & _STATE_MASK == _STATE_ACTIVE for ep in endpoints), False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ELEVATED SUBPROCESS WIZARD
 # ─────────────────────────────────────────────────────────────────────────────
 
+_SEE_MASK_NOCLOSEPROCESS = 0x00000040
+_SEE_MASK_NOASYNC = 0x00000100
+_SW_HIDE = 0
+_ERROR_CANCELLED = 1223
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+
+
+def _run_elevated(exe: str, params: str) -> Tuple[Optional[int], Optional[str]]:
+    """Runs a program through the UAC prompt and waits for it. Returns (exit_code, error)."""
+    info = _SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = _SEE_MASK_NOCLOSEPROCESS | _SEE_MASK_NOASYNC
+    info.lpVerb = "runas"
+    info.lpFile = exe
+    info.lpParameters = params
+    info.nShow = _SW_HIDE
+    if not _shell32.ShellExecuteExW(ctypes.byref(info)):
+        code = ctypes.get_last_error()
+        if code == _ERROR_CANCELLED:
+            return None, "Administrator permission was declined (UAC prompt cancelled)."
+        return None, f"Could not start the elevated setup (Windows error {code})."
+    if not info.hProcess:
+        return None, "Could not track the elevated setup process."
+    try:
+        wait = _kernel32.WaitForSingleObject(info.hProcess, _ELEVATED_TIMEOUT_MS)
+        if wait == _WAIT_TIMEOUT:
+            return None, "Elevated setup timed out."
+        exit_code = wintypes.DWORD()
+        if wait != _WAIT_OBJECT_0 or not _kernel32.GetExitCodeProcess(
+            info.hProcess, ctypes.byref(exit_code)
+        ):
+            return None, "Could not read the elevated setup result."
+        return exit_code.value, None
+    finally:
+        _kernel32.CloseHandle(info.hProcess)
+
 
 def run_elevated_setup() -> dict:
     """
-    Spawns an elevated (admin) child process using audio_setup_worker.py that:
-    1. Re-enables the DualSense audio device via COM & registry if disabled.
-    2. Applies 4-channel format to registry.
-    3. Restarts audio services so changes take effect immediately.
-    4. Sets DualSense volume to 100%.
-    Uses ShellExecuteW 'runas' verb for UAC prompt.
-    Captures complete logs from worker into %TEMP%\\ds_audio_setup.log.
+    Runs the setup worker (audio_setup_worker.run_worker_main) in an elevated process via UAC.
+    The outcome comes back in the exit code only: an admin process must not write files at
+    paths an unprivileged process could predict or choose.
 
     Returns dict: format_ok, device_enabled, volume_ok, error (str or None).
     """
-    worker_script = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "audio_setup_worker.py"
-    )
-    python_exe = sys.executable
-    temp_dir = os.environ.get("TEMP", ".")
-    temp_result = os.path.join(temp_dir, f"ds_setup_res_{os.getpid()}.json")
-    temp_log = os.path.join(temp_dir, f"ds_setup_log_{os.getpid()}.log")
-
+    result = {"format_ok": False, "device_enabled": False, "volume_ok": False, "error": None}
     try:
-        if os.path.exists(temp_result):
-            os.remove(temp_result)
-    except OSError:
-        pass
-
-    try:
-        params = f'"{worker_script}" "{temp_result}" "{temp_log}"'
-        logger.info(f"Launching elevated audio setup worker: {python_exe} {params}")
-
-        # ShellExecuteW with 'runas' triggers UAC elevation dialog
-        ret = ctypes.windll.shell32.ShellExecuteW(
-            None,           # hwnd
-            "runas",        # verb — triggers UAC
-            python_exe,     # file
-            params,         # parameters
-            None,           # directory
-            0,              # nShowCmd = SW_HIDE
-        )
-        # ShellExecuteW returns > 32 on success
-        if ret <= 32:
-            err = f"UAC elevation cancelled or failed (code {ret})."
-            logger.warning(err)
-            return {
-                "format_ok": False,
-                "device_enabled": False,
-                "volume_ok": False,
-                "error": err,
-            }
-
-        # Wait for the worker to write the result JSON (up to 20 seconds)
-        import time
-        for _ in range(40):
-            time.sleep(0.5)
-            if os.path.exists(temp_result):
-                try:
-                    with open(temp_result, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    try:
-                        os.remove(temp_result)
-                    except OSError:
-                        pass
-                    logger.info(f"Elevated audio worker returned: {data}")
-                    return data
-                except Exception as read_e:
-                    logger.debug(f"Waiting for result file to complete write: {read_e}")
-                    continue
-
-        # If timed out, read the worker log file to see what happened
-        log_content = ""
-        if os.path.exists(temp_log):
-            try:
-                with open(temp_log, "r", encoding="utf-8") as f:
-                    log_content = f.read().strip()
-            except Exception:
-                pass
-
-        err_msg = f"Elevated setup timed out. Worker log: {log_content[-300:] if log_content else 'No log produced'}"
-        logger.error(err_msg)
-        return {
-            "format_ok": False,
-            "device_enabled": False,
-            "volume_ok": False,
-            "error": err_msg,
-        }
-
+        args = [ELEVATED_WORKER_FLAG]
+        if not getattr(sys, "frozen", False):
+            project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            args.insert(0, os.path.join(project_root, "main.py"))
+        # Always quote the script path; list2cmdline would only do so when it contains spaces.
+        params = " ".join(a if a.startswith("--") else f'"{a}"' for a in args)
+        logger.info(f"Launching elevated audio setup worker: {sys.executable} {params}")
+        exit_code, error = _run_elevated(sys.executable, params)
     except Exception as e:
         logger.error(f"run_elevated_setup exception: {e}", exc_info=True)
-        return {
-            "format_ok": False,
-            "device_enabled": False,
-            "volume_ok": False,
-            "error": str(e),
-        }
+        exit_code, error = None, str(e)
+
+    if error is None:
+        all_bits = EXIT_FORMAT_OK | EXIT_DEVICE_ENABLED | EXIT_VOLUME_OK
+        if exit_code & ~all_bits != EXIT_MARKER:
+            error = f"Elevated setup failed (exit code {exit_code:#x})."
+        else:
+            result["format_ok"] = bool(exit_code & EXIT_FORMAT_OK)
+            result["device_enabled"] = bool(exit_code & EXIT_DEVICE_ENABLED)
+            result["volume_ok"] = bool(exit_code & EXIT_VOLUME_OK)
+            if not result["format_ok"]:
+                error = "The 4-channel format could not be applied."
+    if error:
+        logger.warning(error)
+    result["error"] = error
+    return result
