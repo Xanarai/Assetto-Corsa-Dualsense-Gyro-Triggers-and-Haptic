@@ -6,13 +6,10 @@ __pycache__/
 # PyInstaller
 build/
 dist/
-*.spec
 *.zip
-build_exe.py
 assets/*.webp
 
 # Testing
-tests/
 .pytest_cache/
 
 # Local configuration
